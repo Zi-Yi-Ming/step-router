@@ -126,6 +126,13 @@ Features:
 - configurable repeats;
 - deterministic public context and independent prefix IDs per group/repeat;
 - append-only history with stable serialization;
+- fixed or model-generated assistant history for controlled replay;
+- deterministic tool-output insertion at selected turns;
+- optional reasoning effort, omitted by default;
+- independent transport, identity, completion, and cache-observability checks;
+- per-model conditional and unconditional cache statistics;
+- pre-routing F-group input estimates that include appended messages and tool output without double-counting history;
+- effective non-sensitive configuration in dry-run output and `run.json`.
 - serial execution and recorded request intervals;
 - direct or Router target;
 - mock and dry-run modes;

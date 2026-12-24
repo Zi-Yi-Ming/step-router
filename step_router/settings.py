@@ -16,6 +16,7 @@ MODEL_SPECS = {
         "router_model": "stepthesis/step5",
         "selected_model": "step5",
         "decision": "step5-static",
+        "reasoning_efforts": ("low", "medium", "high", "xhigh", "max"),
     },
     "step37-flash": {
         "model_id": "step-3.7-flash",
@@ -23,6 +24,7 @@ MODEL_SPECS = {
         "router_model": "stepthesis/step37-flash",
         "selected_model": "step37-flash",
         "decision": "flash-static",
+        "reasoning_efforts": ("low", "medium", "high"),
     },
 }
 

@@ -84,6 +84,17 @@ python -m step_router probe --target router --size-k 8 --policies
 
 各组的首条消息使用独立标识，组内仅追加统一的历史消息。离线演示使用固定回复。在线实验会追加上轮的真实回答，分析组间差异时需考虑回答长度和内容的变化。E 和 F 使用同一组预设难度分数。F 以模型上一次看到的输入长度估计可复用量，未考虑缓存驱逐或副本变化。估计值单独存放，绝不填入观测字段。该实验测量缓存行为，不证明模型回答质量、路由优越性或真实 Agent 任务成功率。
 
+受控回放可只选择需要的组、固定助手历史，并在指定轮插入确定性工具输出：
+
+```bash
+python -m step_router cache --dry-run --groups A,C --history-mode fixed --tool-output-turns 3 --task-mode information-extraction
+python -m step_router cache --mock --groups A,C --history-mode fixed --tool-output-turns 3 --task-mode information-extraction --stream
+```
+
+以上命令均离线执行。默认仍为 A–D 组、真实回答历史、推理任务，且不发送 `reasoning_effort`。真实运行需另行确认额度；实验串行执行、首次失败即停止，不自动重试或回退端点。
+
+组名必须是 A–F 中的单个字母。双模型计划在传输前拒绝相同的 provider model ID；仅 A 或 B 的单模型运行仍允许。F 组在选模前估计新增输入（包括工具输出），并将估计值与实际 usage 分开记录。
+
 在线探测和离线模拟均按运行创建独立目录。run.json 记录实验参数，turns.jsonl 记录每轮指标，summary.csv 和 report.html 展示汇总。导入只生成后两项。命中率使用总命中量除以总输入量，失败或缺失数据的组显示为空。首个推理片段、首个正文片段（ttft_ms）、首个任意有效片段（first_delta_ms）和端到端耗时分别记录。字段含义参见 [Chat Completions API](https://platform.stepfun.com/docs/zh/api-reference/chat/chat-completion-create)。
 
 ## 验收保护
@@ -91,6 +102,9 @@ python -m step_router probe --target router --size-k 8 --policies
 - 分别校验请求模型、Router 选中模型和响应模型；Router 响应必须来自 `upstream`，身份不符立即停止。
 - SSE 返回 `error` 事件时，即使已有部分正文和 `[DONE]` 也判定失败；双模型实验在请求前拒绝相同的 provider model ID。
 - 报告区分 planned、attempted、successful 和 failed。失败或不完整的运行保留原始记录，但不发布汇总缓存、Token 或延迟指标。
+- 逐请求分别记录传输成功、模型身份一致、生成完成和缓存可观测；SSE 首末事件时间在读取流时采集，不代表服务端推理耗时。
+- 分模型报告区分非零命中概率、命中条件下的缓存量，以及包含 miss 的无条件 Token 加权命中率。
+- dry-run 与 `run.json` 记录有效的非敏感实验配置，不记录凭据。
 - `router-only` 在发请求前检查直调基线；缺失或参数不兼容时直接拒绝，避免无效消耗额度。
 - Docker 集成测试使用唯一容器名、owner label、动态端口和临时目录，不修改用户运行态。
 
