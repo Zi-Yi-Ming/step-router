@@ -85,6 +85,14 @@ class ClientTests(unittest.TestCase):
             self.assertIsNone(data["cached"])
 
     @patch("step_router.client.http.client.HTTPSConnection")
+    def test_connection_error_is_safe(self, conn):
+        conn.return_value.request.side_effect = OSError("down")
+        data = client.call("direct", STEP, [], "test", "test-key")
+        self.assertFalse(data["ok"])
+        self.assertIsNone(data["status"])
+        self.assertEqual(data["error"], "OSError")
+
+    @patch("step_router.client.http.client.HTTPSConnection")
     def test_plan_only_and_no_redirect(self, conn):
         instance = connect(conn, status=307)
         data = client.call("direct", STEP, [], "test", "test-key")
@@ -140,7 +148,9 @@ class CliTests(unittest.TestCase):
             self.assertEqual(conn.call_count, 1)
             path, = Path(tmp).glob("*/turns.jsonl")
             self.assertNotIn("test-key", path.read_text())
-            self.assertEqual(json.loads(path.read_text())["status"], 401)
+            record = json.loads(path.read_text())
+            self.assertEqual(record["http_status"], 401)
+            self.assertEqual(record["status"], "error")
 
 
 if __name__ == "__main__":

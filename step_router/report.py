@@ -46,7 +46,8 @@ def write_report(folder, meta, rows, summary):
                   r["first_content_ms"], r["elapsed_ms"]]
         details.append("<tr>" + "".join(f"<td>{fmt(v)}</td>" for v in values) + "</tr>")
     simulation = meta["target"] == "simulation"
-    status = "离线模拟" if simulation else "真实请求 · " + meta["target"]
+    mock = "mock" in meta["target"]
+    status = "离线模拟" if simulation else "Mock · 非真实" if mock else "真实请求 · " + meta["target"]
     success = sum(r["ok"] for r in rows)
     if meta["target"] == "import":
         status = "本地导入 · 来源未核验"
@@ -54,6 +55,8 @@ def write_report(folder, meta, rows, summary):
         status += " · 未完成"
     if simulation:
         note = "假设各模型保留上次完整输入前缀，每轮追加 32 tokens。数值来自模拟，未调用 API。"
+    elif mock:
+        note = "Mock 数据仅验证采集与报告管线，不代表 Step Plan、模型缓存或真实延迟。"
     elif meta["target"] == "import":
         note = "来自外部实验文件，未重新发送请求。缺失指标与未估算费用显示为横线。"
     else:

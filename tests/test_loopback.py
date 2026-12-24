@@ -56,4 +56,4 @@ class LocalProbe(unittest.TestCase):
             self.assertEqual(len(requests), 16)
             self.assertTrue(all(p == "/v1/chat/completions" and a is None for p, _, a in requests))
             file, = Path(tmp).glob("*/turns.jsonl")
-            self.assertTrue(all(json.loads(r)["cached"] is None for r in file.read_text().splitlines()))
+            self.assertTrue(all(json.loads(r)["cached_tokens"] is None for r in file.read_text().splitlines()))

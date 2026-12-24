@@ -36,6 +36,8 @@ def load_rows(path):
             if (mode in {"mock", "simulation", "dry-run", "dry_run"} or
                     obj.get("mock") or obj.get("dry_run") or "mock" in state):
                 raise ValueError("mock")
+            if obj.get("observed") is False or obj.get("data_source") == "mock":
+                raise ValueError("mock")
             group = str(pick(obj.get("group"), obj.get("group_id"))).upper()
             if group not in PATTERNS:
                 raise ValueError("group")
@@ -60,7 +62,8 @@ def load_rows(path):
                        switched=bool(turn and PATTERNS[group][turn] != PATTERNS[group][turn-1]),
                        first_reasoning_ms=timing(obj.get("first_reasoning_ms")),
                        first_content_ms=timing(pick(obj.get("first_content_ms"), obj.get("ttft_ms"))),
-                       elapsed_ms=timing(pick(obj.get("elapsed_ms"), obj.get("latency_ms"))),
+                       elapsed_ms=timing(pick(obj.get("total_latency_ms"), obj.get("latency_ms"), obj.get("elapsed_ms"))),
+                       reasoning=count(pick(obj.get("reasoning_tokens"), fields["reasoning"])),
                        public_cny=None)
         except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
             raise ValueError(f"Line {line_no}: unsupported or inconsistent record. "

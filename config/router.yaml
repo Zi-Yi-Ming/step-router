@@ -1,0 +1,78 @@
+version: v0.5
+
+listeners:
+  - name: http-8899
+    address: 127.0.0.1
+    port: 8899
+    timeout: 120s
+
+providers:
+  defaults:
+    model: step5
+  models:
+    - name: step5
+      provider_model_id: "__STEP5_MODEL_ID__"
+      api_format: openai
+      capabilities: [chat]
+      backend_refs:
+        - name: step-plan-step5
+          provider: openai-compatible
+          endpoint: "__STEP_PLAN_BASE_URL__"
+          protocol: "__STEP_PLAN_PROTOCOL__"
+          weight: 100
+          auth:
+            api_key_env: STEP_PLAN_API_KEY
+
+    - name: step37-flash
+      provider_model_id: "__STEP37_FLASH_MODEL_ID__"
+      api_format: openai
+      capabilities: [chat]
+      backend_refs:
+        - name: step-plan-step37-flash
+          provider: openai-compatible
+          endpoint: "__STEP_PLAN_BASE_URL__"
+          protocol: "__STEP_PLAN_PROTOCOL__"
+          weight: 100
+          auth:
+            api_key_env: STEP_PLAN_API_KEY
+
+entrypoints:
+  - model_names: [step-router-v2, vllm-sr/auto, stepthesis/step5]
+    recipe: default
+    default: true
+  - model_names: [stepthesis/step37-flash]
+    recipe: flash-baseline
+
+recipes:
+  - name: default
+    decisions:
+      - name: step5-static
+        description: Fixed Step 5 baseline for connectivity and cache experiments.
+        priority: 100
+        rules:
+          operator: AND
+          conditions: []
+        modelRefs:
+          - model: step5
+        algorithm:
+          type: static
+          minimum_candidates: 1
+
+  - name: flash-baseline
+    decisions:
+      - name: flash-static
+        description: Fixed Step 3.7 Flash baseline for connectivity and cache experiments.
+        priority: 100
+        rules:
+          operator: AND
+          conditions: []
+        modelRefs:
+          - model: step37-flash
+        algorithm:
+          type: static
+          minimum_candidates: 1
+
+global:
+  router:
+    headers:
+      debug: any
