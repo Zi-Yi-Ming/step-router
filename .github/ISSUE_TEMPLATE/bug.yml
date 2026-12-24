@@ -1,0 +1,21 @@
+name: Bug report
+description: Report a routing, replay or reporting problem.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: Use synthetic inputs. Remove credentials, prompts, full logs and provider request IDs.
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can we reproduce this?
+      description: Include the commit, OS, Python version, command and mode. Include the router version when relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you expect and what happened?
+      description: Include a minimal sanitized example. Keep missing values distinct from zero.
+    validations:
+      required: true

@@ -1,0 +1,24 @@
+name: Experiment proposal
+description: Propose a measurable change to a routing policy or cache experiment.
+title: "[Experiment] "
+body:
+  - type: input
+    id: hypothesis
+    attributes:
+      label: What do you expect to change?
+    validations:
+      required: true
+  - type: textarea
+    id: controls
+    attributes:
+      label: Baseline and comparison
+      description: Describe the models, fixed inputs, context size, repetitions and expected request count.
+    validations:
+      required: true
+  - type: textarea
+    id: metrics
+    attributes:
+      label: How will you evaluate the result?
+      description: Separate simulations from observations. Include a quality check for any claimed cost improvement.
+    validations:
+      required: true
