@@ -42,10 +42,17 @@ E and F use the same preset complexity labels. F estimates reusable prefix lengt
 | `first_content_ms` | First non-empty content delta |
 | `ttft_ms` | First content delta for streaming requests |
 | `total_latency_ms` | Complete response duration |
-| `model_switch_count` | Cumulative switches within a group/repeat |
+| `model_switch_count` | Cumulative verified switches within a group/repeat |
 | `cache_hit_rate` | `sum(cached_tokens) / sum(prompt_tokens)` |
+| `planned` | Requests scheduled by the run |
+| `attempted` | Requests sent, including failures |
+| `successful` | HTTP/content/identity-verified requests |
+| `failed` | Attempted requests that did not pass validation |
+| `completed` | True only when planned = attempted = successful |
 
 Missing values are `null`. A missing cache field makes cache hit rate unobservable; it is not converted to zero.
+
+Failed or incomplete groups retain their raw request records but do not publish aggregate token/cache/latency metrics. JSON, CSV, Markdown, and HTML all report planned/attempted/successful/failed counts and the run status. Mock, real, pending, and completed states are explicit.
 
 ## Outputs
 

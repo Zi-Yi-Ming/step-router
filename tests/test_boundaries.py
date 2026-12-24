@@ -1,5 +1,6 @@
 """Provider and client keys belong to different connections."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +8,7 @@ from unittest.mock import patch
 
 from step_router.cache import run_experiment
 from step_router.settings import resolve_api_key, router_base_url, step_plan_base_url
-from step_router.verify import run_verification
+from step_router.verify import MESSAGES, run_verification
 
 
 class BoundaryTests(unittest.TestCase):
@@ -24,6 +25,8 @@ class BoundaryTests(unittest.TestCase):
         url = "http://host.docker.internal:18080/step_plan/v1"
         cfg = {"STEP_PLAN_API_KEY": "validation-only", "STEP_PLAN_BASE_URL": url}
         self.assertEqual(step_plan_base_url(cfg), url)
+        dynamic = "http://127.0.0.1:23456/step_plan/v1"
+        self.assertEqual(step_plan_base_url({"STEP_PLAN_API_KEY": "validation-only", "STEP_PLAN_BASE_URL": dynamic}), dynamic)
 
     def test_router_credentials_are_separate(self):
         for key in ("", "test-local"):
@@ -31,7 +34,15 @@ class BoundaryTests(unittest.TestCase):
                 call.return_value = {"http_status": 401, "response_model": None,
                                      "router_selected_model": None, "usage": None}
                 env = {"STEP_PLAN_API_KEY": "test-plan", "STEP_ROUTER_API_KEY": key}
-                run_verification(env, Path(tmp) / "verify.json", mode="router", selected="step5")
+                path = Path(tmp) / "verify.json"
+                baseline = {
+                    "passed": True, "http_status": 200, "response_model": "step-5", "error": None,
+                    "request": {"model": "step-5", "messages": MESSAGES, "max_tokens": 128, "temperature": 0, "stream": False},
+                    "checks": {"http_ok": True, "expected_backend_model": True},
+                    "usage": {"prompt_tokens": 1},
+                }
+                path.write_text(json.dumps({"models": {"step5": {"direct": baseline}}}), encoding="utf-8")
+                run_verification(env, path, mode="router", selected="step5")
                 self.assertEqual(call.call_args.args[3], key)
 
     def test_stopped_router_run_reports_correct_target_and_denominator(self):

@@ -29,7 +29,9 @@ class LocalProbe(unittest.TestCase):
                 model = next(model for model, alias in ALIAS.items() if alias == payload["model"])
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
-                self.send_header("x-vsr-selected-model", model)
+                self.send_header("x-vsr-selected-model", "step5" if model == "step-5" else "step37-flash")
+                self.send_header("x-vsr-selected-decision", "step5-static" if model == "step-5" else "flash-static")
+                self.send_header("x-vsr-response-path", "upstream")
                 self.end_headers()
                 event = dict(model=model, choices=[dict(delta={"content": "OK"}, finish_reason="stop")],
                              usage={"prompt_tokens": 30, "completion_tokens": 2})

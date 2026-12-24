@@ -106,7 +106,8 @@ class ClientTests(unittest.TestCase):
     @patch("step_router.client.http.client.HTTPConnection")
     def test_router_path_and_identity(self, conn):
         instance = connect(conn, model=ALIAS[FLASH], headers={
-            "x-vsr-selected-model": "step37-flash", "x-vsr-selected-decision": "flash-static"})
+            "x-vsr-selected-model": "step37-flash", "x-vsr-selected-decision": "flash-static",
+            "x-vsr-response-path": "upstream"})
         data = client.call("router", FLASH, [], "test-session", "")
         self.assertTrue(data["ok"])
         self.assertEqual(instance.request.call_args.args[1], "/v1/chat/completions")

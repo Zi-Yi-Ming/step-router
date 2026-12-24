@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from step_router.verify import run_verification
+from step_router.verify import MESSAGES, run_verification
 
 
 def response(model):
@@ -34,7 +34,13 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(report["models"]["step5"]["router"]["status"], "not_run")
 
     def test_router_only_reuses_direct_result(self):
-        saved = {"path": "A_direct_step5", "passed": True, "http_status": 200, "usage": {"prompt_tokens": 10}}
+        saved = {
+            "path": "A_direct_step5", "passed": True, "http_status": 200,
+            "response_model": "step-5", "error": None,
+            "request": {"model": "step-5", "messages": MESSAGES, "max_tokens": 128, "temperature": 0, "stream": False},
+            "checks": {"http_ok": True, "expected_backend_model": True},
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+        }
         routed = response("step-5")
         routed.update({"router_selected_model": "step5", "router_selected_decision": "step5-static", "router_response_path": "upstream"})
         with patch("step_router.verify.request_chat", return_value=routed):
@@ -45,6 +51,69 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(report["models"]["step5"]["direct"], saved)
         self.assertTrue(report["models"]["step5"]["router"]["passed"])
         self.assertEqual(report["summary"]["reused_direct"], ["step5"])
+
+    def test_router_usage_missing_is_not_preserved(self):
+        saved = {
+            "path": "A_direct_step5", "passed": True, "http_status": 200,
+            "response_model": "step-5", "error": None,
+            "request": {"model": "step-5", "messages": MESSAGES, "max_tokens": 128, "temperature": 0, "stream": False},
+            "checks": {"http_ok": True, "expected_backend_model": True},
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+        }
+        routed = response("step-5")
+        routed.update({"router_selected_model": "step5", "router_selected_decision": "step5-static", "router_response_path": "upstream", "usage": None})
+        with patch("step_router.verify.request_chat", return_value=routed):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "result.json"
+                path.write_text(json.dumps({"models": {"step5": {"direct": saved}}}), encoding="utf-8")
+                report = run_verification({"STEP_PLAN_API_KEY": "secret-key"}, path, mode="router", selected="step5")
+        self.assertEqual(report["models"]["step5"]["router"]["usage_passthrough"]["status"], "missing")
+        self.assertFalse(report["models"]["step5"]["router"]["passed"])
+
+    def test_two_empty_usage_objects_are_unobservable(self):
+        saved = {
+            "path": "A_direct_step5", "passed": True, "http_status": 200,
+            "response_model": "step-5", "error": None,
+            "request": {"model": "step-5", "messages": MESSAGES, "max_tokens": 128, "temperature": 0, "stream": False},
+            "checks": {"http_ok": True, "expected_backend_model": True}, "usage": {},
+        }
+        routed = response("step-5")
+        routed.update({"router_selected_model": "step5", "router_selected_decision": "step5-static", "router_response_path": "upstream", "usage": {}})
+        with patch("step_router.verify.request_chat", return_value=routed):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "result.json"
+                path.write_text(json.dumps({"models": {"step5": {"direct": saved}}}), encoding="utf-8")
+                report = run_verification({"STEP_PLAN_API_KEY": "secret-key"}, path, mode="router", selected="step5")
+        self.assertEqual(report["models"]["step5"]["router"]["usage_passthrough"]["status"], "unobservable")
+        self.assertFalse(report["models"]["step5"]["router"]["passed"])
+
+    def test_router_only_rejects_incompatible_baseline_before_request(self):
+        saved = {"path": "A_direct_step5", "passed": True, "http_status": 200, "usage": {"prompt_tokens": 10}}
+        with patch("step_router.verify.request_chat") as transport:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "result.json"
+                path.write_text(json.dumps({"models": {"step5": {"direct": saved}}}), encoding="utf-8")
+                report = run_verification({"STEP_PLAN_API_KEY": "secret-key"}, path, mode="router", selected="step5")
+        self.assertEqual(transport.call_count, 0)
+        self.assertEqual(report["status"], "baseline_incompatible")
+        self.assertIn("step5", report["baseline_errors"])
+
+    def test_router_only_rejects_stream_mismatch_before_request(self):
+        saved = {
+            "path": "A_direct_step5", "passed": True, "http_status": 200,
+            "response_model": "step-5", "error": None,
+            "request": {"model": "step-5", "messages": MESSAGES, "max_tokens": 128, "temperature": 0, "stream": False},
+            "checks": {"http_ok": True, "expected_backend_model": True},
+            "usage": {"prompt_tokens": 10},
+        }
+        with patch("step_router.verify.request_chat") as transport:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "result.json"
+                path.write_text(json.dumps({"models": {"step5": {"direct": saved}}}), encoding="utf-8")
+                report = run_verification({"STEP_PLAN_API_KEY": "secret-key"}, path, mode="router", selected="step5", stream=True)
+        self.assertEqual(transport.call_count, 0)
+        self.assertEqual(report["status"], "baseline_incompatible")
+        self.assertIn("stream", report["baseline_errors"]["step5"])
 
     def test_missing_key_is_recorded(self):
         with tempfile.TemporaryDirectory() as tmp:

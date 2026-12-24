@@ -49,10 +49,14 @@ def write_report(folder, meta, rows, summary):
     mock = "mock" in meta["target"]
     status = "离线模拟" if simulation else "Mock · 非真实" if mock else "真实请求 · " + meta["target"]
     success = sum(r["ok"] for r in rows)
+    attempted = meta.get("attempted", len(rows))
+    failed = meta.get("failed", attempted - success)
     if meta["target"] == "import":
         status = "本地导入 · 来源未核验"
     if success < meta["planned"]:
         status += " · 未完成"
+    if failed:
+        status += f" · {failed} 失败"
     if simulation:
         note = "假设各模型保留上次完整输入前缀，每轮追加 32 tokens。数值来自模拟，未调用 API。"
     elif mock:
@@ -64,7 +68,7 @@ def write_report(folder, meta, rows, summary):
     page = Template(Path(__file__).with_name("report.html").read_text(encoding="utf-8"))
     html = page.substitute(
         mode=status, note=note, run=escape(meta["run_id"]), success=success,
-        count=meta["planned"], rows="".join(groups), details="".join(details),
+        count=meta["planned"], failed=failed, rows="".join(groups), details="".join(details),
         size=meta["size_k"] or 8, s=list(RATES[STEP]), f=list(RATES[FLASH]),
     )
     (folder / "report.html").write_text(html, encoding="utf-8")

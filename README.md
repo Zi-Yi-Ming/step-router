@@ -66,6 +66,13 @@ Run the mock pipeline with `python -m step_router cache --mock --context-tokens 
 
 See [runtime setup](docs/runtime.md), [architecture](docs/architecture.md) and the [experiment protocol](docs/experiment.md) before running a live experiment.
 
+## Validation safeguards
+
+- Model identity is checked separately for the requested model, Router-selected model, and response model. Router responses must be `upstream`; invalid responses stop the run.
+- Cache reports distinguish planned, attempted, successful, and failed requests. Failed or incomplete runs retain raw records but suppress aggregate cache/token/latency metrics.
+- Router-only verification rejects missing or incompatible direct baselines before sending a request.
+- Docker integration uses a unique container name, owner label, dynamic ports, and temporary directories; it does not modify user runtime state.
+
 ## Development
 
 ```bash

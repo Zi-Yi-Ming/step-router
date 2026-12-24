@@ -58,6 +58,42 @@ def _load_saved_models(path: Path) -> dict[str, Any]:
     return models if isinstance(models, dict) else {}
 
 
+def _usage_passthrough(direct_usage: Any, router_usage: Any) -> dict[str, Any]:
+    if not isinstance(direct_usage, dict) or not direct_usage:
+        return {"status": "unobservable", "direct_keys": [], "router_keys": sorted(flatten_usage_keys(router_usage)), "fields_preserved": False}
+    if not isinstance(router_usage, dict) or not router_usage:
+        return {"status": "missing", "direct_keys": sorted(flatten_usage_keys(direct_usage)), "router_keys": [], "fields_preserved": False}
+    direct_keys = flatten_usage_keys(direct_usage)
+    router_keys = flatten_usage_keys(router_usage)
+    preserved = direct_keys.issubset(router_keys)
+    return {
+        "status": "preserved" if preserved else "missing",
+        "direct_keys": sorted(direct_keys),
+        "router_keys": sorted(router_keys),
+        "fields_preserved": preserved,
+    }
+
+
+def _baseline_error(record: Any, native_model: str, request_info: dict[str, Any]) -> str | None:
+    if not isinstance(record, dict):
+        return "missing direct baseline"
+    if record.get("passed") is not True or record.get("http_status") != 200 or record.get("error"):
+        return "direct baseline is not successful"
+    if record.get("response_model") != native_model:
+        return "direct baseline model does not match current provider model ID"
+    request = record.get("request")
+    if not isinstance(request, dict):
+        return "direct baseline request metadata is missing"
+    for field in ("model", "messages", "max_tokens", "temperature", "stream"):
+        expected = native_model if field == "model" else request_info[field]
+        if request.get(field) != expected:
+            return f"direct baseline {field} is incompatible"
+    checks = record.get("checks")
+    if not isinstance(checks, dict) or not checks or not all(checks.values()):
+        return "direct baseline checks are incomplete"
+    return None
+
+
 def run_verification(
     env: Mapping[str, str],
     result_path: Path,
@@ -114,6 +150,27 @@ def run_verification(
     max_tokens = int(env.get("STEPTHESIS_MAX_TOKENS", "128"))
     temperature = float(env.get("STEPTHESIS_TEMPERATURE", "0"))
     request_info = {"messages": MESSAGES, "max_tokens": max_tokens, "temperature": temperature, "stream": stream}
+    baseline_errors: dict[str, str] = {}
+    if mode == "router":
+        for key in keys:
+            error = _baseline_error(saved.get(key, {}).get("direct"), native_model_id(env, key), request_info)
+            if error:
+                baseline_errors[key] = error
+        if baseline_errors:
+            for key in keys:
+                if key in saved:
+                    report["models"][key]["direct"] = saved[key]["direct"]
+            report["status"] = "baseline_incompatible"
+            report["baseline_errors"] = baseline_errors
+            report["summary"] = {
+                "passed": False,
+                "reason": "direct_baseline_missing_or_incompatible",
+                "direct_passed": {key: None for key in keys},
+                "router_passed": {key: None for key in keys},
+                "reused_direct": [],
+            }
+            write_report(report, result_path, api_key, router_key)
+            return report
 
     for key in keys:
         spec = MODEL_SPECS[key]
@@ -164,12 +221,9 @@ def run_verification(
                     and router["router_response_path"] == "upstream"
                 ),
             }
-            if isinstance(direct, dict) and isinstance(direct.get("usage"), dict) and isinstance(router.get("usage"), dict):
-                direct_keys = flatten_usage_keys(direct["usage"])
-                router_keys = flatten_usage_keys(router["usage"])
-                preserved = direct_keys.issubset(router_keys)
-                router["usage_passthrough"] = {"direct_keys": sorted(direct_keys), "router_keys": sorted(router_keys), "fields_preserved": preserved}
-                router["checks"]["usage_fields_preserved"] = preserved
+            passthrough = _usage_passthrough(direct.get("usage") if isinstance(direct, dict) else None, router.get("usage"))
+            router["usage_passthrough"] = passthrough
+            router["checks"]["usage_fields_preserved"] = passthrough["status"] == "preserved"
             router["passed"] = all(router["checks"].values())
 
         report["models"][key] = {

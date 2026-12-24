@@ -17,6 +17,7 @@
 | `step_router/settings.py` | Model IDs, entrypoints, Step Plan path policy |
 | `step_router/env.py` | `.env` parsing with process-environment precedence |
 | `step_router/telemetry.py` | Usage extraction and validation |
+| `step_router/identity.py` | Requested/selected/response model identity and upstream-path validation |
 | `step_router/experiment.py` | A–F policies, fixtures, cost estimates, legacy summary compatibility |
 | `step_router/cache.py` | Serial cache experiment engine and JSONL/CSV/Markdown/HTML output |
 | `step_router/verify.py` | Direct vs Router connectivity and usage-passthrough checks |
@@ -66,6 +67,8 @@ Important fields:
 - raw provider data: `usage`, `usage_metrics`.
 
 Observed values, estimates, and mock values are separate fields. Missing observations are `null`.
+
+Identity validation distinguishes `requested_model`, `selected_model`, and `response_model`. Direct calls require the response model to match the requested provider ID. Router calls require the expected logical selection and decision, an `upstream` response path, and a response model matching the native ID, Router alias, or selected alias. Invalid responses stop the run and never update prefix estimates or successful statistics.
 
 ## Report compatibility
 

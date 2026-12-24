@@ -46,39 +46,64 @@ def render_config(template_path: Path, output_path: Path, env: Mapping[str, str]
     return output_path
 
 
-def build_docker_command(config_path: Path, container_name: str = CONTAINER, image: str = IMAGE) -> list[str]:
-    return [
+def build_docker_command(
+    config_path: Path,
+    container_name: str = CONTAINER,
+    image: str = IMAGE,
+    host_port: int = 8899,
+    labels: Mapping[str, str] | None = None,
+) -> list[str]:
+    command = [
         "docker", "run", "-d", "--name", container_name,
         "--add-host=host.docker.internal:host-gateway",
-        "-p", "127.0.0.1:8899:8899",
+        "-p", f"127.0.0.1:{host_port}:8899",
         "-e", "VLLM_SR_GATEWAY=standalone",
         "-e", "STEP_PLAN_API_KEY",
         "-v", f"{config_path.parent.resolve()}:/app/config",
-        image,
-        "/app/config/router.runtime.yaml",
     ]
+    for name, value in (labels or {}).items():
+        command.extend(["--label", f"{name}={value}"])
+    command.extend([image, "/app/config/router.runtime.yaml"])
+    return command
 
 
 def _docker(args: list[str], env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
 
 
-def start_router(env: Mapping[str, str], container_name: str = CONTAINER) -> int:
+def start_router(
+    env: Mapping[str, str],
+    container_name: str = CONTAINER,
+    config_dir: Path | None = None,
+    template_path: Path | None = None,
+    host_port: int = 8899,
+    labels: Mapping[str, str] | None = None,
+) -> int:
     if not resolve_api_key(env):
         print("STEP_PLAN_API_KEY is missing; run scripts/init_credentials.ps1 or set it in .env", file=sys.stderr)
         return 2
     if _docker(["docker", "inspect", container_name]).returncode == 0:
         print(f"container {container_name} already exists; stop/remove it before starting", file=sys.stderr)
         return 1
-    config_path = render_config(ROOT / "config" / "router.yaml", ROOT / "config" / "router.runtime.yaml", env)
+    config_dir = config_dir or ROOT / "config"
+    config_path = render_config(template_path or ROOT / "config" / "router.yaml", config_dir / "router.runtime.yaml", env)
     runtime_env = dict(env)
     runtime_env["STEP_PLAN_API_KEY"] = resolve_api_key(env)
-    result = _docker(build_docker_command(config_path, container_name), env=runtime_env)
+    result = _docker(build_docker_command(config_path, container_name, host_port=host_port, labels=labels), env=runtime_env)
     if result.returncode != 0:
         print(result.stderr.strip(), file=sys.stderr)
         return result.returncode
     print(result.stdout.strip())
     return 0
+
+
+def cleanup_owned_container(container_name: str, label: str, value: str) -> bool:
+    inspect = _docker(["docker", "inspect", container_name, "--format", '{{index .Config.Labels "' + label + '"}}'])
+    if inspect.returncode != 0 or inspect.stdout.strip() != value:
+        return False
+    _docker(["docker", "stop", container_name])
+    _docker(["docker", "rm", container_name])
+    return True
 
 
 def stop_router(container_name: str = CONTAINER) -> int:

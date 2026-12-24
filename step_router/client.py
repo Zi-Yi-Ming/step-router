@@ -12,8 +12,8 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from .env import load_project_env
-from .experiment import ALIAS, STEP
-from .settings import DIRECT_PATH, ROUTER_PATH
+from .identity import validate_identity
+from .settings import DIRECT_PATH, MODEL_SPECS, ROUTER_PATH, native_model_id
 from .telemetry import count, extract_usage_metrics
 
 
@@ -229,11 +229,26 @@ def _response_content(body: Any) -> str:
     return ""
 
 
-def call(target, model, messages, session, key):
+def _logical_model(model: str) -> str | None:
+    if model in MODEL_SPECS:
+        return model
+    for key, spec in MODEL_SPECS.items():
+        if model in {spec["model_id"], spec["router_model"], spec["selected_model"]}:
+            return key
+    return None
+
+
+def call(target, model, messages, session, key, env=None):
+    env = env or {}
+    logical = _logical_model(model)
     if target == "direct":
         url, requested = "https://api.stepfun.com" + DIRECT_PATH, model
+        native_model = model
+        router_model = model
     elif target == "router":
-        url, requested = "http://127.0.0.1:8899" + ROUTER_PATH, ALIAS[model]
+        native_model = native_model_id(env, logical) if logical else model
+        router_model = MODEL_SPECS[logical]["router_model"] if logical else model
+        url, requested = "http://127.0.0.1:8899" + ROUTER_PATH, router_model
     else:
         raise ValueError("unsupported endpoint")
     extra = {"x-session-id": session, "x-conversation-id": session} if target == "router" else None
@@ -260,20 +275,28 @@ def call(target, model, messages, session, key):
         "done": data["done"],
         "elapsed_ms": data["total_latency_ms"],
         "error": data["error"],
+        "identity_status": None,
+        "identity_errors": [],
     }
     if data["error"]:
         return info
-    accepted = {model}
-    if target == "router":
-        accepted.add("step5" if model == STEP else "step37-flash")
-    identity = info["selected"] if target == "router" else None
-    reported = info["returned_model"]
-    if identity and identity not in accepted:
-        info["error"] = "unexpected selected model"
-    elif reported not in accepted and not (identity and reported in {None, requested}):
-        info["error"] = "unverified response model"
-    elif info["response_path"] not in (None, "upstream"):
-        info["error"] = "non-upstream response"
+    identity = validate_identity(
+        target=target,
+        logical_model=logical or model,
+        requested_model=requested,
+        native_model=native_model,
+        router_model=router_model,
+        selected_model=info["selected"],
+        selected_decision=info["decision"],
+        response_model=info["returned_model"],
+        response_path=info["response_path"],
+        expected_selected_model=MODEL_SPECS[logical]["selected_model"] if logical and target == "router" else None,
+        expected_decision=MODEL_SPECS[logical]["decision"] if logical and target == "router" else None,
+    )
+    info["identity_status"] = identity["status"]
+    info["identity_errors"] = identity["errors"]
+    if identity["status"] != "verified":
+        info["error"] = "; ".join(identity["errors"])
     elif not info["done"] or not info["finish"]:
         info["error"] = "incomplete stream"
     elif info["first_content_ms"] is None:

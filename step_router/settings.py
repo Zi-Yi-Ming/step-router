@@ -37,10 +37,10 @@ def step_plan_base_url(env: Mapping[str, str]) -> str:
     if raw == DEFAULT_STEP_PLAN_BASE_URL:
         return raw
     # Only the local integration harness uses HTTP, with a dummy value.
-    if resolve_api_key(env) == "validation-only" and raw in {
-        "http://127.0.0.1:18080/step_plan/v1",
-        "http://host.docker.internal:18080/step_plan/v1",
-    }:
+    if resolve_api_key(env) == "validation-only" and re.fullmatch(
+        r"http://(?:127[.]0[.]0[.]1|host[.]docker[.]internal):[1-9][0-9]{0,4}/step_plan/v1",
+        raw,
+    ):
         return raw
     raise ValueError("Step Plan requires " + DEFAULT_STEP_PLAN_BASE_URL)
 

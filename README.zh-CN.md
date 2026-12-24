@@ -86,6 +86,13 @@ python -m step_router probe --target router --size-k 8 --policies
 
 在线探测和离线模拟均按运行创建独立目录。run.json 记录实验参数，turns.jsonl 记录每轮指标，summary.csv 和 report.html 展示汇总。导入只生成后两项。命中率使用总命中量除以总输入量，失败或缺失数据的组显示为空。首个推理片段、首个正文片段（ttft_ms）、首个任意有效片段（first_delta_ms）和端到端耗时分别记录。字段含义参见 [Chat Completions API](https://platform.stepfun.com/docs/zh/api-reference/chat/chat-completion-create)。
 
+## 验收保护
+
+- 分别校验请求模型、Router 选中模型和响应模型；Router 响应必须来自 `upstream`，身份不符立即停止。
+- 报告区分 planned、attempted、successful 和 failed。失败或不完整的运行保留原始记录，但不发布汇总缓存、Token 或延迟指标。
+- `router-only` 在发请求前检查直调基线；缺失或参数不兼容时直接拒绝，避免无效消耗额度。
+- Docker 集成测试使用唯一容器名、owner label、动态端口和临时目录，不修改用户运行态。
+
 ## 下一步
 
 先检查固定模型连续调用能否稳定返回缓存命中量，再比较 C 组第四轮与 A 组第四轮。校准真实前缀保留时间、跨副本波动与切回成本后，再引入语义分类器，使用可执行测试衡量任务质量。

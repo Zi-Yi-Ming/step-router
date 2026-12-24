@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping
 from .client import request_chat
 from .env import load_project_env
 from .experiment import FLASH, STEP, TRACE, choose, summarize as legacy_summarize
+from .identity import validate_identity
 from .report import write_report as write_html_report
 from .settings import router_base_url, MODEL_SPECS, chat_url, native_model_id, resolve_api_key, step_plan_base_url
 from .telemetry import extract_usage_metrics
@@ -84,39 +85,65 @@ def _percentile(values: list[float], quantile: float) -> float | None:
     return round(ordered[index], 3)
 
 
-def summarize_records(records: list[dict[str, Any]]) -> dict[str, Any]:
-    metrics = [record.get("usage_metrics") or extract_usage_metrics(record.get("usage")) for record in records]
+def summarize_records(records: list[dict[str, Any]], planned: int | None = None) -> dict[str, Any]:
+    attempted = len(records)
+    successful_records = [
+        record for record in records
+        if record.get("ok") and record.get("identity_status", "verified") == "verified"
+    ]
+    successful = len(successful_records)
+    failed = attempted - successful
+    planned = attempted if planned is None else planned
+    completed = planned == attempted == successful and failed == 0
+    metrics = [record.get("usage_metrics") or extract_usage_metrics(record.get("usage")) for record in successful_records]
     prompts = [item.get("prompt_tokens") for item in metrics]
     cached = [item.get("cached_tokens") for item in metrics]
     uncached = [item.get("uncached_tokens") for item in metrics]
     completions = [item.get("completion_tokens") for item in metrics]
-    cache_observable = bool(records) and all(type(value) is int for value in prompts + cached)
-    prompt_sum = sum(value for value in prompts if type(value) is int) if any(type(value) is int for value in prompts) else None
-    cached_sum = sum(value for value in cached if type(value) is int) if cache_observable else None
-    uncached_sum = sum(value for value in uncached if type(value) is int) if cache_observable else None
-    output_sum = sum(value for value in completions if type(value) is int) if any(type(value) is int for value in completions) else None
-    ttft_values = [record["ttft_ms"] for record in records if isinstance(record.get("ttft_ms"), (int, float))]
-    latency_values = [record["total_latency_ms"] for record in records if isinstance(record.get("total_latency_ms"), (int, float))]
+    reasoning = [item.get("reasoning_tokens") for item in metrics]
+    cache_observable = completed and bool(metrics) and all(type(value) is int for value in prompts + cached)
+    prompt_sum = sum(prompts) if completed and all(type(value) is int for value in prompts) else None
+    cached_sum = sum(cached) if cache_observable else None
+    uncached_sum = sum(uncached) if cache_observable else None
+    output_sum = sum(completions) if completed and all(type(value) is int for value in completions) else None
+    reasoning_sum = sum(reasoning) if completed and all(type(value) is int for value in reasoning) else None
+    ttft_values = [record["ttft_ms"] for record in successful_records if isinstance(record.get("ttft_ms"), (int, float))]
+    latency_values = [record["total_latency_ms"] for record in successful_records if isinstance(record.get("total_latency_ms"), (int, float))]
+    timing_complete = completed and len(ttft_values) == successful
+    latency_complete = completed and len(latency_values) == successful
     return {
-        "requests": len(records),
+        "planned": planned,
+        "attempted": attempted,
+        "successful": successful,
+        "failed": failed,
+        "completed": completed,
+        "status": "completed" if completed else "failed" if failed else "incomplete",
+        "requests": attempted,
         "prompt_tokens": prompt_sum,
         "cached_tokens": cached_sum,
         "uncached_tokens": uncached_sum,
         "cache_hit_rate": cached_sum / prompt_sum if cache_observable and prompt_sum else None,
         "cache_observable": cache_observable,
         "completion_tokens": output_sum,
-        "reasoning_tokens": sum(item["reasoning_tokens"] for item in metrics if type(item.get("reasoning_tokens")) is int) if any(type(item.get("reasoning_tokens")) is int for item in metrics) else None,
-        "ttft_mean_ms": _mean(ttft_values),
-        "ttft_p50_ms": _percentile(ttft_values, 0.50),
-        "ttft_p95_ms": _percentile(ttft_values, 0.95),
-        "total_latency_mean_ms": _mean(latency_values),
-        "total_latency_p50_ms": _percentile(latency_values, 0.50),
-        "total_latency_p95_ms": _percentile(latency_values, 0.95),
-        "model_switch_count": sum(1 for record in records if record.get("model_switched")),
+        "reasoning_tokens": reasoning_sum,
+        "ttft_mean_ms": _mean(ttft_values) if timing_complete else None,
+        "ttft_p50_ms": _percentile(ttft_values, 0.50) if timing_complete else None,
+        "ttft_p95_ms": _percentile(ttft_values, 0.95) if timing_complete else None,
+        "total_latency_mean_ms": _mean(latency_values) if latency_complete else None,
+        "total_latency_p50_ms": _percentile(latency_values, 0.50) if latency_complete else None,
+        "total_latency_p95_ms": _percentile(latency_values, 0.95) if latency_complete else None,
+        "model_switch_count": sum(1 for record in successful_records if record.get("model_switched")),
     }
 
 
 def _mock_transport(_url: str, model: str, _messages: list[dict[str, str]], _api_key: str, _timeout: float, **_kwargs: Any) -> dict[str, Any]:
+    selected = decision = response_path = None
+    for spec in MODEL_SPECS.values():
+        if model == spec["router_model"]:
+            selected = spec["selected_model"]
+            decision = spec["decision"]
+            response_path = "upstream"
+            break
     return {
         "http_status": 200,
         "response_model": model,
@@ -125,6 +152,9 @@ def _mock_transport(_url: str, model: str, _messages: list[dict[str, str]], _api
         "first_reasoning_ms": None,
         "total_latency_ms": 8.0,
         "content": "mock response",
+        "router_selected_model": selected,
+        "router_selected_decision": decision,
+        "router_response_path": response_path,
         "usage": {"prompt_tokens": 1000, "completion_tokens": 10, "total_tokens": 1010, "prompt_tokens_details": {"cached_tokens": 750}},
     }
 
@@ -133,19 +163,27 @@ def _redact(text: str, secret: str) -> str:
     return text.replace(secret, "***REDACTED***") if secret else text
 
 
-def _write_summary_csv(path: Path, records: list[dict[str, Any]]) -> None:
+def _write_summary_csv(path: Path, records: list[dict[str, Any]], metadata: dict[str, Any]) -> None:
     fields = [
-        "scope", "requests", "prompt_tokens", "cached_tokens", "uncached_tokens",
+        "scope", "run_type", "target", "status", "planned", "attempted", "successful", "failed", "completed",
+        "requests", "prompt_tokens", "cached_tokens", "uncached_tokens",
         "cache_hit_rate", "cache_observable", "completion_tokens", "reasoning_tokens",
         "ttft_mean_ms", "ttft_p50_ms", "ttft_p95_ms", "total_latency_mean_ms",
         "total_latency_p50_ms", "total_latency_p95_ms", "model_switch_count",
     ]
-    scopes = [("overall", records)] + [(group, [row for row in records if row["group"] == group]) for group in dict.fromkeys(row["group"] for row in records)]
+    scopes = [("overall", records, metadata["planned_requests"])]
+    for group in dict.fromkeys(row["group"] for row in records):
+        scopes.append((group, [row for row in records if row["group"] == group], 4 * metadata["repeats"]))
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
-        for scope, rows in scopes:
-            writer.writerow({"scope": scope, **summarize_records(rows)})
+        for scope, rows, planned in scopes:
+            writer.writerow({
+                "scope": scope,
+                "run_type": metadata["run_type"],
+                "target": metadata["target"],
+                **summarize_records(rows, planned=planned),
+            })
 
 
 def _write_markdown(path: Path, records: list[dict[str, Any]], summary: dict[str, Any], metadata: dict[str, Any]) -> None:
@@ -154,8 +192,10 @@ def _write_markdown(path: Path, records: list[dict[str, Any]], summary: dict[str
         "# Cache behavior report",
         "",
         f"Run type: **{metadata['run_type']}**",
+        f"Run status: **{metadata.get('status', 'unknown')}**",
         f"Run ID: `{metadata['run_id']}`",
-        f"Context target: {metadata['context_tokens']} tokens; repeats: {metadata['repeats']}; requests: {len(records)}",
+        f"Context target: {metadata['context_tokens']} tokens; repeats: {metadata['repeats']}; "
+        f"planned/attempted/successful/failed: {summary['planned']}/{summary['attempted']}/{summary['successful']}/{summary['failed']}",
         "",
         "> Mock runs validate instrumentation only and are not evidence about Step Plan caching.",
         "",
@@ -176,6 +216,8 @@ def _write_markdown(path: Path, records: list[dict[str, Any]], summary: dict[str
         f"- End-to-end mean / P95: {summary['total_latency_mean_ms']} / {summary['total_latency_p95_ms']} ms.",
         f"- Model switches: {summary['model_switch_count']}.",
     ]
+    if not summary["completed"]:
+        lines.append("- Aggregate token/cache/latency metrics are suppressed because the run or group is incomplete.")
     if switches:
         lines.append("- Switch turns:")
         for row in switches:
@@ -229,6 +271,10 @@ def _write_html(folder: Path, records: list[dict[str, Any]], metadata: dict[str,
         "command": "cache",
         "target": "cache-mock" if metadata["run_type"] == "mock" else "cache-" + metadata["target"],
         "planned": metadata["planned_requests"],
+        "attempted": len(records),
+        "successful": sum(1 for row in records if row.get("ok") and row.get("identity_status", "verified") == "verified"),
+        "failed": sum(1 for row in records if not row.get("ok") or row.get("identity_status", "verified") != "verified"),
+        "run_status": metadata.get("status", "completed"),
         "size_k": max(1, metadata["context_tokens"] // 1024),
     }
     write_html_report(folder, meta, rows, legacy_summarize(rows))
@@ -236,6 +282,7 @@ def _write_html(folder: Path, records: list[dict[str, Any]], metadata: dict[str,
 
 def _write_pending(folder: Path, run_id: str, plan: list[dict[str, Any]], metadata: dict[str, Any]) -> dict[str, Any]:
     folder.mkdir(parents=True, exist_ok=False)
+    metadata.update({"status": "pending", "attempted": 0, "successful": 0, "failed": 0, "completed": False})
     status = {
         "schema": "step_router.cache-run-status/v1",
         "status": "skipped_missing_env",
@@ -247,10 +294,7 @@ def _write_pending(folder: Path, run_id: str, plan: list[dict[str, Any]], metada
     }
     (folder / "run.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     (folder / "turns.jsonl").write_text(json.dumps(status) + "\n", encoding="utf-8")
-    (folder / "summary.csv").write_text(
-        "scope,requests,prompt_tokens,cached_tokens,uncached_tokens,cache_hit_rate,cache_observable,completion_tokens,reasoning_tokens,ttft_mean_ms,ttft_p50_ms,ttft_p95_ms,total_latency_mean_ms,total_latency_p50_ms,total_latency_p95_ms,model_switch_count\n",
-        encoding="utf-8",
-    )
+    _write_summary_csv(folder / "summary.csv", [], metadata)
     (folder / "report.md").write_text(
         "# Cache behavior report\n\nStatus: `skipped_missing_env`\n\n"
         f"Run ID: `{run_id}`; planned requests: {len(plan)}.\n\n"
@@ -336,17 +380,18 @@ def run_experiment(
             previous_model = None
             switches = 0
             previous_finished = None
-            seen_native: dict[str, int] = {}
+            seen_logical: dict[str, int] = {}
             estimate = context_tokens
             for item in items:
                 index = item["turn"] - 1
                 if item["group"] in {"E", "F"}:
-                    decision = choose(item["group"], index, estimate, seen_native)
+                    decision = choose(item["group"], index, estimate, seen_logical)
                     model_key = "step5" if decision.model == STEP else "step37-flash"
                     reason = decision.reason
                 else:
                     model_key = item["model"]
                     reason = "fixed"
+                policy_model = decision.model if item["group"] in {"E", "F"} else (STEP if model_key == "step5" else FLASH)
                 native_model = native_model_id(env, model_key)
                 request_model = native_model if target == "direct" else MODEL_SPECS[model_key]["router_model"]
                 started = time.perf_counter()
@@ -354,11 +399,25 @@ def run_experiment(
                 finished = time.perf_counter()
                 usage = result.get("usage")
                 metrics = result.get("usage_metrics") or extract_usage_metrics(usage)
-                switched = previous_model is not None and model_key != previous_model
+                identity = validate_identity(
+                    target=target,
+                    logical_model=model_key,
+                    requested_model=request_model,
+                    native_model=native_model,
+                    router_model=MODEL_SPECS[model_key]["router_model"],
+                    selected_model=result.get("router_selected_model"),
+                    selected_decision=result.get("router_selected_decision"),
+                    response_model=result.get("response_model"),
+                    response_path=result.get("router_response_path"),
+                    expected_selected_model=MODEL_SPECS[model_key]["selected_model"] if target == "router" else None,
+                    expected_decision=MODEL_SPECS[model_key]["decision"] if target == "router" else None,
+                )
+                transport_ok = result.get("http_status") == 200 and not result.get("error") and bool(result.get("content", "").strip())
+                ok = transport_ok and identity["status"] == "verified"
+                switched = bool(ok and previous_model is not None and model_key != previous_model)
                 if switched:
                     switches += 1
-                ok = result.get("http_status") == 200 and not result.get("error") and bool(result.get("content", "").strip())
-                predicted = seen_native.get(native_model, 0) if item["group"] == "F" else None
+                predicted = seen_logical.get(policy_model, 0) if item["group"] == "F" else None
                 record = {
                     "schema": "step_router.cache-request/v1",
                     "run_id": run_id,
@@ -368,6 +427,10 @@ def run_experiment(
                     "model": native_model,
                     "model_key": model_key,
                     "request_model": request_model,
+                    "selected_model": result.get("router_selected_model"),
+                    "response_model": result.get("response_model"),
+                    "identity_status": identity["status"],
+                    "identity_errors": identity["errors"],
                     "mock": mock,
                     "observed": not mock,
                     "target": target,
@@ -380,7 +443,6 @@ def run_experiment(
                     "history_message_count": len(messages),
                     "prompt_sha256": hashlib.sha256(json.dumps(messages, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
                     "http_status": result.get("http_status"),
-                    "response_model": result.get("response_model"),
                     "request_id": result.get("request_id"),
                     "request_url_path": result.get("request_url_path", "/step_plan/v1/chat/completions" if target == "direct" else "/v1/chat/completions"),
                     "router_selected_model": result.get("router_selected_model"),
@@ -408,28 +470,41 @@ def run_experiment(
                 handle.write(_redact(json.dumps(record, ensure_ascii=False), api_key) + "\n")
                 handle.flush()
                 records.append(record)
-                messages.append({"role": "assistant", "content": result.get("content", "")})
-                if item["turn"] < 4:
-                    messages.append({"role": "user", "content": TASKS[item["turn"]]})
-                previous_model = model_key
-                previous_finished = finished
-                if metrics["prompt_tokens"] is not None:
-                    seen_native[native_model] = metrics["prompt_tokens"]
-                    estimate = metrics["prompt_tokens"] + 32
+                if ok:
+                    messages.append({"role": "assistant", "content": result.get("content", "")})
+                    if item["turn"] < 4:
+                        messages.append({"role": "user", "content": TASKS[item["turn"]]})
+                    previous_model = model_key
+                    previous_finished = finished
+                    if metrics["prompt_tokens"] is not None:
+                        seen_logical[policy_model] = metrics["prompt_tokens"]
+                        estimate = metrics["prompt_tokens"] + 32
                 if not ok:
                     failed = True
                     break
             if failed:
                 break
 
-    summary = summarize_records(records)
+    summary = summarize_records(records, planned=len(plan))
+    status = "failed" if summary["failed"] or summary["attempted"] < summary["planned"] else "completed_mock" if mock else "completed"
+    metadata.update({
+        "status": status,
+        "attempted": summary["attempted"],
+        "successful": summary["successful"],
+        "failed": summary["failed"],
+        "completed": summary["completed"],
+    })
+    (folder / "run.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     _write_html(folder, records, metadata)
-    _write_summary_csv(folder / "summary.csv", records)
+    _write_summary_csv(folder / "summary.csv", records, metadata)
     _write_markdown(folder / "report.md", records, summary, metadata)
     return {
-        "status": "failed" if failed else "completed_mock" if mock else "completed",
+        "status": status,
         "run_id": run_id,
-        "requests": len(records),
+        "planned": summary["planned"],
+        "attempted": summary["attempted"],
+        "successful": summary["successful"],
+        "failed": summary["failed"],
         "summary": summary,
         "folder": str(folder),
     }
