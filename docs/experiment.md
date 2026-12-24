@@ -43,7 +43,7 @@ For replay and input audits, each request record includes `prefix_id`, `history_
 
 ### F-group input and cache estimates
 
-Before an F-group routing decision, the engine estimates the current input length independently of the current request's usage. The first turn uses a lightweight character-based estimate. Later turns start from the previous request's observed `prompt_tokens` and add an estimate for only the newly appended assistant and user messages. This includes newly inserted tool output without recounting tool output already present in history.
+Before an F-group routing decision, the engine estimates the current input length independently of the current request's usage. The first turn uses a lightweight character-based estimate. Later turns start from the previous request's observed `prompt_tokens` and add an estimate for only the newly appended assistant and user messages. If the previous usage is missing, the full input falls back to a character-based estimate, while `estimated_input_delta_tokens` still counts only messages appended since the previous request. This includes newly inserted tool output without recounting tool output already present in history.
 
 The reusable-prefix estimate remains separate: it uses the previous observed prompt length for the same logical model, bounded by the estimated current input length. F-group records persist `estimated_input_tokens`, `estimated_input_delta_tokens`, `input_estimate_method`, `estimated_cached_tokens`, and `cache_estimate_method`. The current request's real usage is never used to make its own routing decision.
 

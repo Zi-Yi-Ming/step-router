@@ -160,6 +160,51 @@ class ControlledCacheTests(unittest.TestCase):
         self.assertEqual(rows[2]["input_estimate_method"], "previous_prompt_plus_appended_messages")
         self.assertEqual(rows[2]["cache_estimate_method"], "previous_same_model_prompt_tokens")
 
+    def test_missing_usage_first_turn_keeps_full_input_as_delta(self):
+        calls = []
+        def transport(_url, model, *_args, **_kwargs):
+            calls.append(model)
+            result = transport_result(None, model)
+            if len(calls) == 1:
+                result["usage"] = None
+            return result
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_experiment({}, Path(tmp), context_tokens=100, groups="A", history_mode="fixed", mock=True, run_id="missing-usage-1", transport=transport)
+            rows = [json.loads(line) for line in (Path(result["folder"]) / "turns.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(rows[0]["estimated_input_delta_tokens"], rows[0]["estimated_input_tokens"])
+
+    def test_missing_usage_second_turn_counts_only_appended_messages(self):
+        calls = []
+        def transport(_url, model, *_args, **_kwargs):
+            calls.append(model)
+            result = transport_result(None, model)
+            if len(calls) <= 2:
+                result["usage"] = None
+            return result
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_experiment({}, Path(tmp), context_tokens=100, groups="A", history_mode="fixed", mock=True, run_id="missing-usage-2", transport=transport)
+            rows = [json.loads(line) for line in (Path(result["folder"]) / "turns.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(
+            rows[1]["estimated_input_delta_tokens"],
+            rows[1]["estimated_input_tokens"] - rows[0]["estimated_input_tokens"],
+        )
+
+    def test_missing_usage_third_turn_counts_only_appended_messages(self):
+        calls = []
+        def transport(_url, model, *_args, **_kwargs):
+            calls.append(model)
+            result = transport_result(None, model)
+            if len(calls) <= 3:
+                result["usage"] = None
+            return result
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_experiment({}, Path(tmp), context_tokens=100, groups="A", history_mode="fixed", mock=True, run_id="missing-usage-3", transport=transport)
+            rows = [json.loads(line) for line in (Path(result["folder"]) / "turns.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(
+            rows[2]["estimated_input_delta_tokens"],
+            rows[2]["estimated_input_tokens"] - rows[1]["estimated_input_tokens"],
+        )
+
     def test_status_flags_and_stream_fields_are_saved(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = run_experiment({}, Path(tmp), context_tokens=100, groups="A", mock=True, run_id="flags", transport=transport_result)

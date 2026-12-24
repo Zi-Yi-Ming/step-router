@@ -181,10 +181,10 @@ def _estimate_input_tokens(
     previous_prompt_tokens: int | None,
     previous_message_count: int,
 ) -> tuple[int, int, str]:
+    appended = _estimate_messages_tokens(messages[previous_message_count:])
     if previous_prompt_tokens is None:
         estimated = _estimate_messages_tokens(messages)
-        return estimated, estimated, "message_chars_div_4"
-    appended = _estimate_messages_tokens(messages[previous_message_count:])
+        return estimated, appended, "message_chars_div_4"
     return previous_prompt_tokens + appended, appended, "previous_prompt_plus_appended_messages"
 
 
