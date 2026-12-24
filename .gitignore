@@ -11,3 +11,19 @@ results/
 .runtime/
 *.log
 .DS_Store
+
+# Local runtimes and research artifacts
+.venv-*/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+config/router.runtime.yaml
+config/router-runtime.json
+config/.vllm-sr/
+.upstream/
+upstream/
+models/
+*.safetensors
+*.gguf

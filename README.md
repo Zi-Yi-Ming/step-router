@@ -1,79 +1,69 @@
 # Step Router
 
-Step 5 和 Step 3.7 Flash 都能接手下一轮时，值得为了更低的输出单价重新计算一大段历史吗？
+English · [简体中文](README.zh-CN.md) · [Contributing](CONTRIBUTING.md)
 
-这是一个独立的缓存感知路由研究原型，与阶跃星辰原有的同名服务没有隶属关系。支持纯 Python 离线模拟、已有实验记录导入、Step Plan 直调，以及通过本地 [vLLM Semantic Router](https://github.com/vllm-project/semantic-router) 静态入口回放。
+**When should a coding agent switch models if its current model already has a warm prompt cache?**
 
-## 一分钟上手
+Step Router is a research prototype for comparing Step 5 and Step 3.7 Flash on multi-turn workloads. Replay the same task sequence, inspect which model each policy selects, and compare prefix reuse, latency and estimated cost. Run locally, call Step Plan directly, or route through [vLLM Semantic Router](https://github.com/vllm-project/semantic-router).
 
-Python 3.10+，仅使用标准库。在仓库根目录运行以下命令。无需 Key、Docker 或安装依赖。
+This project is independent of StepFun’s hosted service. The policies use supplied difficulty scores. Live performance and task quality remain unverified.
+
+## Run the demo
+
+Use Python 3.12 from the repository root. The offline demo needs only the standard library.
 
 ```bash
 python -m step_router demo
+```
+
+Open the printed `results/demo-*/report.html` locally. The six traces show simulated cache reuse. Move the sliders to change the reusable prefix and expected output length. The demo makes no API calls.
+
+## Try one routing decision
+
+Suppose Step 5 has already processed 30,000 of the next 31,000 input tokens. Flash has a cold cache. The next task is simple enough for either model.
+
+```bash
 python -m step_router decide --complexity 0.2 --prompt 31000 --step-cached 30000 --output 32
-python -m unittest discover -s tests -v
 ```
 
-打开终端最后打印的 `results/demo-*/report.html`。调节已缓存的前缀和预计输出长度，比较留在 Step 5 和切到冷启动 Flash 的单次开销。演示假设各模型分别保留上轮完整输入，每轮增加 32 个 token。所有延迟留空。
+| Expected output | Step 5 | Step 3.7 Flash | Selected |
+| ---: | ---: | ---: | --- |
+| 32 tokens | ¥0.02864 | ¥0.04211 | Step 5 |
+| 2,048 tokens | ¥0.06896 | ¥0.05844 | Step 3.7 Flash |
 
-### 一次决策
+These estimates use the [price snapshot](step_router/experiment.py) and assume equal output lengths. The [public tariff](https://platform.stepfun.com/docs/zh/guides/pricing/details) and Step Plan subscription accounting are separate. Replace `32` with `2048` to reproduce the second row.
 
-`decide` 接收外部难度分数、输入长度、两个模型的可复用前缀估计量和预计输出长度。难度达到 0.7 时优先 Step 5，低于 0.7 时选择下式较小的模型。
+## Compare policies
 
-```text
-估算费用 = ((输入 - 命中) × 未命中价 + 命中 × 命中价 + 输出 × 输出价) / 1,000,000
-```
+| Group | Policy | Four turns |
+| --- | --- | --- |
+| A | Step 5 baseline | S S S S |
+| B | Flash baseline | F F F F |
+| C | Switch out and back | S S F S |
+| D | Alternate | S F S F |
+| E | Route by preset difficulty | S F F S |
+| F | Route by difficulty and estimated prefix reuse | Selected per turn |
 
-`--flash-cached` 和 `--step-cached` 均默认 0。难度阈值是可替换的初始假设。比较使用 [StepFun 公开 API 单价](https://platform.stepfun.com/docs/zh/guides/pricing/details) 的快照，保存在 `step_router/experiment.py`。它不能预测 Step Plan 实际扣量。
+Compare the last turn of C with the last turn of A to investigate cache reuse after switching back. Compare E with F to isolate the effect of adding prefix estimates. The weighted hit rate is total cached tokens divided by total prompt tokens. Missing cache telemetry remains unknown.
 
-## 复用已有 StepThesis 数据
-
-保留原项目的 Docker、路由配置、凭据和采集脚本。从本仓库目录运行以下命令即可离线导入，无需复制 Key。
-
-```powershell
-python -m step_router report D:/dev/StepThesis/results/cache-experiment.jsonl
-```
-
-每行应有 group（A–D）、model（真实 ID、静态入口或后端名）、prompt_tokens 和可选的 cached_tokens、completion_tokens、ttft_ms 等。也支持 Chat Completions 的嵌套 usage 对象。例子如下。
-
-```json
-{"group":"A","turn":1,"model":"step-5","status":"ok","prompt_tokens":8192,"cached_tokens":0,"completion_tokens":8}
-```
-
-每组按四轮顺序提交，轮次从 1 开始，重复实验重新计数。全为 skipped_missing_env 时只提示 PENDING。混合状态、标明 mock 的记录、不完整序列与不支持的字段结构会停止导入。导入文件的来源无法独立验证。真实文件如果采用不同的字段名，请在 `step_router/importer.py` 里补映射，并用脱敏样本添加测试。
-
-## 可选的真实接入
-
-已有本地采集结果时优先导入。下列命令默认只打印计划。只有显式添加 `--live` 才会发送请求，使用相应的订阅额度。
+## Plan a run
 
 ```bash
 python -m step_router smoke --target direct
-python -m step_router smoke --target router
 python -m step_router probe --target direct --size-k 8
 python -m step_router probe --target router --size-k 8 --policies
+python -m step_router report path/to/cache-experiment.jsonl
 ```
 
-- 直调固定使用 `https://api.stepfun.com/step_plan/v1/chat/completions`。优先读取进程变量 STEP_PLAN_API_KEY，其次是本仓库根目录的 .env，最后可在交互终端隐藏输入。不会写回密钥或自动回退到普通付费 API。
-- 本地模式只连接 `http://127.0.0.1:8899/v1/chat/completions`，使用 `stepthesis/step5` 和 `stepthesis/step37-flash` 两个入口。需先自行在原工程启动已配置 Step Plan 的 Router。仅当网关需要单独认证时设置 STEP_ROUTER_API_KEY。上游地址、计费和路由行为由你的网关配置控制，客户端无法替它保证。
-- smoke 默认每个端点各请求两个模型，共 4 次。指定单个端点时为 2 次。使用独立的会话 ID 检查流式响应和返回模型。Router 记录可获得的 selected model、decision 和 response path。
-- probe 默认向一个端点串行发出 16 次请求。可选 1、8、16、32、64 K 规模，按代码行数近似生成。以模型实际返回的 prompt_tokens 为准。每轮最大输出设置为 256。添加 --policies 会扩展为 24 次。每次启动都使用新的运行 ID，重复运行会再次消耗额度。
-- 不跟随重定向，不自动重试，首次失败即停止，保留已完成的逐轮记录。禁止提交 .env、原始凭据及真实响应日志。
+- `smoke` and `probe` print a plan by default. Adding `--live` sends requests and may consume quota. The default probe schedules 16 calls. Adding `--policies` schedules 24.
+- Direct mode uses the Step Plan endpoint and `STEP_PLAN_API_KEY`. Keep secrets in environment variables or a local, ignored `.env` file. See [the example](.env.example).
+- Router mode expects a local gateway on port 8899 with static aliases `stepthesis/step5` and `stepthesis/step37-flash`. Verify its upstream configuration before sending requests.
+- `report` reads completed A–D traces locally. Use one JSONL row per turn, grouped in sequences of four. It never contacts a provider.
 
-## 实验设计
+## Development
 
-| 组别 | 策略 | 四轮轨迹 |
-| --- | --- | --- |
-| A | 固定 Step 5 | S S S S |
-| B | 固定 Flash | F F F F |
-| C | 切出再切回 | S S F S |
-| D | 交替切换 | S F S F |
-| E | 按预置难度分流 | S F F S |
-| F | 难度门槛 + 前缀成本估计 | 每轮选择 |
+```bash
+python -m unittest discover -s tests -v
+```
 
-各组的首条消息使用独立标识，组内仅追加统一的历史消息。上一轮的回答被固定成 OK，使模型输出差异不会改变下一轮输入。E 和 F 使用同一组预设难度分数。F 以模型上一次看到的输入长度估计可复用量，未考虑缓存驱逐或副本变化。估计值单独存放，绝不填入观测字段。该实验测量缓存行为，不证明模型回答质量、路由优越性或真实 Agent 任务成功率。
-
-在线探测和离线模拟均按运行创建独立目录。run.json 记录实验参数，turns.jsonl 记录每轮指标，summary.csv 和 report.html 展示汇总。导入只生成后两项。命中率使用总命中量除以总输入量，失败或缺失数据的组显示为空。首个推理片段、首个正文片段（ttft_ms）、首个任意有效片段（first_delta_ms）和端到端耗时分别记录。字段含义参见 [Chat Completions API](https://platform.stepfun.com/docs/zh/api-reference/chat/chat-completion-create)。
-
-## 下一步
-
-先检查固定模型连续调用能否稳定返回缓存命中量，再比较 C 组第四轮与 A 组第四轮。校准真实前缀保留时间、跨副本波动与切回成本后，再引入语义分类器，使用可执行测试衡量任务质量。
+See the [contribution guide](CONTRIBUTING.md) for reproducibility and data handling. For a walkthrough of the metric definitions and import format, see the [Chinese guide](README.zh-CN.md).
