@@ -46,6 +46,17 @@ These estimates use the [price snapshot](step_router/experiment.py) and assume e
 
 Compare the last turn of C with the last turn of A to investigate cache reuse after switching back. Compare E with F to isolate the effect of adding prefix estimates. The weighted hit rate is total cached tokens divided by total prompt tokens. Missing cache telemetry remains unknown.
 
+## Controlled replay
+
+Select only the groups you need, keep assistant history fixed, and insert a deterministic tool result at chosen turns:
+
+```bash
+python -m step_router cache --dry-run --groups A,C --history-mode fixed --tool-output-turns 3 --task-mode information-extraction
+python -m step_router cache --mock --groups A,C --history-mode fixed --tool-output-turns 3 --task-mode information-extraction --stream
+```
+
+Both commands are offline. The defaults remain A–D, model-generated history, reasoning tasks, and no `reasoning_effort`. Live runs are serial, stop on the first failure, and never retry or fall back to another endpoint.
+
 ## Plan a run
 
 ```bash
@@ -71,6 +82,8 @@ See [runtime setup](docs/runtime.md), [architecture](docs/architecture.md) and t
 - Model identity is checked separately for the requested model, Router-selected model, and response model. Router responses must be `upstream`; invalid responses stop the run.
 - SSE `error` events fail the request even after partial content and `[DONE]`; dual-model runs reject identical provider model IDs before sending requests.
 - Cache reports distinguish planned, attempted, successful, and failed requests. Failed or incomplete runs retain raw records but suppress aggregate cache/token/latency metrics.
+- Request records distinguish transport success, model identity, generation completion, and cache observability. SSE first/last-event timing is collected while reading the stream; it is not a measurement of server-side reasoning duration.
+- Per-model reports separate non-zero-hit probability and conditional cached amounts from the unconditional token-weighted hit rate.
 - Router-only verification rejects missing or incompatible direct baselines before sending a request.
 - Docker integration uses a unique container name, owner label, dynamic ports, and temporary directories; it does not modify user runtime state.
 

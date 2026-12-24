@@ -18,7 +18,11 @@ def fake_transport(_url, model, _messages, _api_key, _timeout, **_kwargs):
         "request_id": "mock-request",
         "ttft_ms": 10.0,
         "first_reasoning_ms": None,
+        "first_delta_ms": 10.0,
+        "time_to_headers_ms": 1.0,
         "total_latency_ms": 20.0,
+        "finish": "stop",
+        "done": True,
         "content": "mock response",
         "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
     }
@@ -79,7 +83,7 @@ class CacheTests(unittest.TestCase):
         def echo(_url, model, _messages, _api_key, _timeout, **_kwargs):
             return {
                 "http_status": 200, "response_model": model, "request_id": "real-mock",
-                "ttft_ms": 1.0, "total_latency_ms": 2.0, "content": "ok",
+                "ttft_ms": 1.0, "total_latency_ms": 2.0, "content": "ok", "finish": "stop", "done": True,
                 "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
             }
         with patch("step_router.cache.request_chat", side_effect=echo) as transport:
@@ -92,7 +96,7 @@ class CacheTests(unittest.TestCase):
         def always_step5(_url, _model, _messages, _api_key, _timeout, **_kwargs):
             return {
                 "http_status": 200, "response_model": "step-5", "request_id": "wrong-model",
-                "ttft_ms": 1.0, "total_latency_ms": 2.0, "content": "ok",
+                "ttft_ms": 1.0, "total_latency_ms": 2.0, "content": "ok", "finish": "stop", "done": True,
                 "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
             }
         with tempfile.TemporaryDirectory() as tmp:
@@ -108,7 +112,7 @@ class CacheTests(unittest.TestCase):
         def always_step5(_url, _model, _messages, _api_key, _timeout, **_kwargs):
             return {
                 "http_status": 200, "response_model": "step-5", "request_id": "wrong-model",
-                "ttft_ms": 1.0, "total_latency_ms": 2.0, "content": "ok",
+                "ttft_ms": 1.0, "total_latency_ms": 2.0, "content": "ok", "finish": "stop", "done": True,
                 "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
             }
         with tempfile.TemporaryDirectory() as tmp:
@@ -125,8 +129,11 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(overall["successful"], "4")
         self.assertEqual(overall["failed"], "1")
         self.assertEqual(overall["cache_hit_rate"], "")
+        self.assertEqual(result["summary"]["model_cache_stats"], {})
+        self.assertFalse(any(row["scope"].startswith("model:") for row in rows))
         self.assertEqual(metadata["status"], "failed")
         self.assertIn("metrics are suppressed", markdown)
+        self.assertNotIn("Per-model cache statistics", markdown)
         self.assertIn("4 / 16", html)
         self.assertIn("1 失败", html)
 

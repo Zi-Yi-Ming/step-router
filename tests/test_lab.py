@@ -78,6 +78,30 @@ class ClientTests(unittest.TestCase):
         self.assertEqual((data["cached"], data["reasoning"]), (80, 6))
         self.assertNotIn("hidden", json.dumps(data))
 
+    def test_stream_timing_is_collected_during_iteration(self):
+        lines = [
+            b'data: {"model":"step-5","choices":[{"delta":{"role":"assistant"}}]}',
+            b'data: {"model":"step-5","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}',
+            b'data: [DONE]',
+        ]
+        data = client.parse_stream(lines, 0, collect_timing=True)
+        self.assertIsNotNone(data["sse_first_data_ms"])
+        self.assertIsNotNone(data["sse_last_data_ms"])
+        self.assertGreaterEqual(data["sse_last_data_ms"], data["sse_first_data_ms"])
+        self.assertGreaterEqual(data["first_delta_ms"], data["sse_first_data_ms"])
+        self.assertLessEqual(data["first_delta_ms"], data["sse_last_data_ms"] + 0.01)
+
+    @patch("step_router.client.http.client.HTTPSConnection")
+    def test_reasoning_effort_payload_is_optional(self, conn):
+        connect(conn)
+        client.request_chat("https://api.stepfun.com/step_plan/v1/chat/completions", STEP, [], "test-key", 5, stream=True)
+        default_body = json.loads(conn.return_value.request.call_args.kwargs["body"])
+        self.assertNotIn("reasoning_effort", default_body)
+        connect(conn)
+        client.request_chat("https://api.stepfun.com/step_plan/v1/chat/completions", STEP, [], "test-key", 5, stream=True, reasoning_effort="high")
+        high_body = json.loads(conn.return_value.request.call_args.kwargs["body"])
+        self.assertEqual(high_body["reasoning_effort"], "high")
+
     def test_stream_error_event_after_content_is_not_success(self):
         lines = [
             b'data: {"model":"step-5","choices":[{"delta":{"content":"partial"}}]}',

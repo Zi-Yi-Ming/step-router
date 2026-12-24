@@ -34,6 +34,30 @@ TASKS = [
     "Propose the smallest plausible fix in one sentence.",
     "State the next debugging step in one sentence.",
 ]
+EXTRACTION_TASKS = [
+    "Extract the main module name and return only the name.",
+    "Extract the failing test name and return only the name.",
+    "Extract the proposed fix as a short phrase.",
+    "Extract the next debugging step as a short phrase.",
+]
+FIXED_ASSISTANT = [
+    "ACK: initial inspection complete.",
+    "ACK: root-cause hypothesis recorded.",
+    "ACK: patch proposal recorded.",
+]
+TOOL_BLOCKS = [
+    "# simulated repository file: router/prefix_cache.py\n"
+    "def prefix_key(model, messages):\n"
+    "    return model, tuple((m['role'], m['content']) for m in messages)\n",
+    "# simulated test log\n"
+    "test_prefix_reuse_after_append PASSED\n"
+    "test_model_switch_isolation PASSED\n"
+    "test_tool_output_append_only PASSED\n",
+    "# simulated tool output\n"
+    "cache_namespace=provider-managed\n"
+    "history_mode=append-only\n"
+    "tool_schema=static\n",
+]
 FIXED_SNIPPETS = [
     "def parse_config(raw):\n    return {line.split('=', 1)[0]: line.split('=', 1)[1] for line in raw.splitlines() if '=' in line}\n",
     "class RouterContext:\n    def __init__(self, request_id, messages):\n        self.request_id = request_id\n        self.messages = messages\n",
@@ -44,19 +68,64 @@ FIXED_SNIPPETS = [
 ]
 
 
-def build_plan(context_tokens: int, repeats: int, run_id: str, policies: bool = False) -> list[dict[str, Any]]:
+def normalize_groups(groups: str | None, policies: bool) -> list[str]:
+    if groups is None:
+        return list("ABCDEF") if policies else list("ABCD")
+    selected = [group.strip().upper() for group in groups.split(",") if group.strip()]
+    if not selected or any(group not in "ABCDEF" for group in selected):
+        raise ValueError("groups must be a comma-separated subset of A-F")
+    return list(dict.fromkeys(selected))
+
+
+def build_tool_output(target_tokens: int = 1024) -> str:
+    target_chars = max(1, target_tokens) * 4
+    parts = ["SIMULATED_TOOL_OUTPUT_BEGIN\n"]
+    length = len(parts[0])
+    index = 0
+    while length < target_chars:
+        block = f"\n# deterministic block {index:04d}\n" + TOOL_BLOCKS[index % len(TOOL_BLOCKS)]
+        parts.append(block)
+        length += len(block)
+        index += 1
+    parts.append("\nSIMULATED_TOOL_OUTPUT_END\n")
+    return "".join(parts)
+
+
+def build_plan(
+    context_tokens: int,
+    repeats: int,
+    run_id: str,
+    policies: bool = False,
+    groups: str | None = None,
+    task_mode: str = "reasoning",
+    tool_output_turns: list[int] | None = None,
+    tool_output_tokens: int = 1024,
+) -> list[dict[str, Any]]:
+    if task_mode not in {"reasoning", "information-extraction"}:
+        raise ValueError("task_mode must be reasoning or information-extraction")
+    selected_groups = normalize_groups(groups, policies)
+    tool_output_turns = sorted(set(tool_output_turns or []))
+    if any(turn < 1 or turn > 4 for turn in tool_output_turns):
+        raise ValueError("tool output turns must be between 1 and 4")
     plan: list[dict[str, Any]] = []
     for repeat in range(repeats):
-        for group, sequence in GROUPS.items():
+        for group in selected_groups:
+            sequence = GROUPS.get(group)
             prefix_id = hashlib.sha256(f"{run_id}:{group}:{repeat}".encode()).hexdigest()[:16]
-            for turn, model in enumerate(sequence, start=1):
-                plan.append({"run_id": run_id, "group": group, "repeat": repeat, "turn": turn, "model": model, "prefix_id": prefix_id, "context_tokens_target": context_tokens})
-        if policies:
-            for group in ("E", "F"):
-                prefix_id = hashlib.sha256(f"{run_id}:{group}:{repeat}".encode()).hexdigest()[:16]
-                for turn in range(1, 5):
-                    model = (STEP if TRACE[turn - 1][0] >= 0.7 else FLASH) if group == "E" else "dynamic"
-                    plan.append({"run_id": run_id, "group": group, "repeat": repeat, "turn": turn, "model": model, "prefix_id": prefix_id, "context_tokens_target": context_tokens})
+            for turn in range(1, 5):
+                model = sequence[turn - 1] if sequence else (STEP if TRACE[turn - 1][0] >= 0.7 else FLASH) if group == "E" else "dynamic"
+                plan.append({
+                    "run_id": run_id,
+                    "group": group,
+                    "repeat": repeat,
+                    "turn": turn,
+                    "model": model,
+                    "prefix_id": prefix_id,
+                    "context_tokens_target": context_tokens,
+                    "task_mode": task_mode,
+                    "tool_output_turns": tool_output_turns,
+                    "tool_output_tokens": tool_output_tokens,
+                })
     return plan
 
 
@@ -85,6 +154,40 @@ def _percentile(values: list[float], quantile: float) -> float | None:
     return round(ordered[index], 3)
 
 
+def _record_metrics(record: dict[str, Any]) -> dict[str, Any]:
+    extracted = extract_usage_metrics(record.get("usage"))
+    supplied = record.get("usage_metrics")
+    metrics = {**extracted, **supplied} if isinstance(supplied, dict) else extracted
+    if metrics.get("uncached_tokens") is None and type(metrics.get("prompt_tokens")) is int and type(metrics.get("cached_tokens")) is int:
+        metrics["uncached_tokens"] = metrics["prompt_tokens"] - metrics["cached_tokens"]
+    return metrics
+
+
+def _cache_observable(record: dict[str, Any]) -> bool:
+    metrics = _record_metrics(record)
+    return type(metrics.get("prompt_tokens")) is int and type(metrics.get("cached_tokens")) is int
+
+
+def _model_cache_stats(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    stats: dict[str, dict[str, Any]] = {}
+    for model_key in dict.fromkeys(record.get("model_key") for record in records if record.get("model_key")):
+        rows = [record for record in records if record.get("model_key") == model_key and _cache_observable(record)]
+        hits = [record for record in rows if _record_metrics(record)["cached_tokens"] > 0]
+        prompt_sum = sum(_record_metrics(record)["prompt_tokens"] for record in rows) if rows else None
+        cached_sum = sum(_record_metrics(record)["cached_tokens"] for record in rows) if rows else None
+        hit_prompt_sum = sum(_record_metrics(record)["prompt_tokens"] for record in hits) if hits else None
+        hit_cached_sum = sum(_record_metrics(record)["cached_tokens"] for record in hits) if hits else None
+        stats[model_key] = {
+            "cache_observable_calls": len(rows),
+            "nonzero_hit_probability": len(hits) / len(rows) if rows else None,
+            "conditional_cached_tokens_sum": hit_cached_sum,
+            "conditional_cached_tokens_mean": round(hit_cached_sum / len(hits), 3) if hits else None,
+            "conditional_hit_rate": hit_cached_sum / hit_prompt_sum if hits and hit_prompt_sum else None,
+            "unconditional_weighted_hit_rate": cached_sum / prompt_sum if rows and prompt_sum else None,
+        }
+    return stats
+
+
 def summarize_records(records: list[dict[str, Any]], planned: int | None = None) -> dict[str, Any]:
     attempted = len(records)
     successful_records = [
@@ -95,7 +198,7 @@ def summarize_records(records: list[dict[str, Any]], planned: int | None = None)
     failed = attempted - successful
     planned = attempted if planned is None else planned
     completed = planned == attempted == successful and failed == 0
-    metrics = [record.get("usage_metrics") or extract_usage_metrics(record.get("usage")) for record in successful_records]
+    metrics = [_record_metrics(record) for record in successful_records]
     prompts = [item.get("prompt_tokens") for item in metrics]
     cached = [item.get("cached_tokens") for item in metrics]
     uncached = [item.get("uncached_tokens") for item in metrics]
@@ -133,6 +236,7 @@ def summarize_records(records: list[dict[str, Any]], planned: int | None = None)
         "total_latency_p50_ms": _percentile(latency_values, 0.50) if latency_complete else None,
         "total_latency_p95_ms": _percentile(latency_values, 0.95) if latency_complete else None,
         "model_switch_count": sum(1 for record in successful_records if record.get("model_switched")),
+        "model_cache_stats": _model_cache_stats(successful_records) if completed else {},
     }
 
 
@@ -150,7 +254,11 @@ def _mock_transport(_url: str, model: str, _messages: list[dict[str, str]], _api
         "request_id": "mock-request",
         "ttft_ms": 5.0,
         "first_reasoning_ms": None,
+        "first_delta_ms": 5.0,
+        "time_to_headers_ms": 1.0,
         "total_latency_ms": 8.0,
+        "finish": "stop",
+        "done": True,
         "content": "mock response",
         "router_selected_model": selected,
         "router_selected_decision": decision,
@@ -170,20 +278,30 @@ def _write_summary_csv(path: Path, records: list[dict[str, Any]], metadata: dict
         "cache_hit_rate", "cache_observable", "completion_tokens", "reasoning_tokens",
         "ttft_mean_ms", "ttft_p50_ms", "ttft_p95_ms", "total_latency_mean_ms",
         "total_latency_p50_ms", "total_latency_p95_ms", "model_switch_count",
+        "cache_observable_calls", "nonzero_hit_probability",
+        "conditional_cached_tokens_sum", "conditional_cached_tokens_mean",
+        "conditional_hit_rate", "unconditional_weighted_hit_rate",
     ]
     scopes = [("overall", records, metadata["planned_requests"])]
     for group in dict.fromkeys(row["group"] for row in records):
         scopes.append((group, [row for row in records if row["group"] == group], 4 * metadata["repeats"]))
+    if summarize_records(records, planned=metadata["planned_requests"])["completed"]:
+        for model_key in dict.fromkeys(row.get("model_key") for row in records if row.get("model_key")):
+            scopes.append((f"model:{model_key}", [row for row in records if row.get("model_key") == model_key], len([row for row in records if row.get("model_key") == model_key])))
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
         for scope, rows, planned in scopes:
-            writer.writerow({
+            summary = summarize_records(rows, planned=planned)
+            row = {
                 "scope": scope,
                 "run_type": metadata["run_type"],
                 "target": metadata["target"],
-                **summarize_records(rows, planned=planned),
-            })
+                **{key: value for key, value in summary.items() if key != "model_cache_stats"},
+            }
+            if scope.startswith("model:"):
+                row.update(summary["model_cache_stats"].get(scope.split(":", 1)[1], {}))
+            writer.writerow(row)
 
 
 def _write_markdown(path: Path, records: list[dict[str, Any]], summary: dict[str, Any], metadata: dict[str, Any]) -> None:
@@ -218,6 +336,15 @@ def _write_markdown(path: Path, records: list[dict[str, Any]], summary: dict[str
     ]
     if not summary["completed"]:
         lines.append("- Aggregate token/cache/latency metrics are suppressed because the run or group is incomplete.")
+    if summary.get("model_cache_stats"):
+        lines.append("- Per-model cache statistics:")
+        for model_key, stats in summary["model_cache_stats"].items():
+            lines.append(
+                f"  - {model_key}: observable={stats['cache_observable_calls']}, "
+                f"non-zero probability={stats['nonzero_hit_probability']}, "
+                f"conditional cached mean={stats['conditional_cached_tokens_mean']}, "
+                f"unconditional weighted hit={stats['unconditional_weighted_hit_rate']}."
+            )
     if switches:
         lines.append("- Switch turns:")
         for row in switches:
@@ -343,17 +470,35 @@ def run_experiment(
     run_id: str | None = None,
     transport: Callable[..., dict[str, Any]] | None = None,
     target: str = "direct",
+    groups: str | None = None,
+    history_mode: str = "model",
+    tool_output_turns: list[int] | None = None,
+    tool_output_tokens: int = 1024,
+    task_mode: str = "reasoning",
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     if target not in {"direct", "router"}:
         raise ValueError("target must be direct or router")
+    if history_mode not in {"model", "fixed"}:
+        raise ValueError("history_mode must be model or fixed")
+    if task_mode not in {"reasoning", "information-extraction"}:
+        raise ValueError("task_mode must be reasoning or information-extraction")
+    if tool_output_tokens < 1:
+        raise ValueError("tool_output_tokens must be positive")
     run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:6]
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}", run_id):
         raise ValueError("Choose a short, filename-safe run ID")
     if context_tokens < 1 or repeats < 1:
         raise ValueError("Context and repeat counts must be positive")
-    if native_model_id(env, "step5") == native_model_id(env, "step37-flash"):
+    selected_groups = normalize_groups(groups, policies)
+    uses_both_models = any(group not in {"A", "B"} for group in selected_groups)
+    if uses_both_models and native_model_id(env, "step5") == native_model_id(env, "step37-flash"):
         raise ValueError("STEP5_MODEL_ID and STEP37_FLASH_MODEL_ID must differ for dual-model experiments")
-    plan = build_plan(context_tokens, repeats, run_id, policies=policies)
+    plan = build_plan(
+        context_tokens, repeats, run_id, policies=policies, groups=groups,
+        task_mode=task_mode, tool_output_turns=tool_output_turns,
+        tool_output_tokens=tool_output_tokens,
+    )
     if dry_run:
         return {"status": "dry_run", "run_id": run_id, "plan": plan}
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -369,6 +514,12 @@ def run_experiment(
         "run_type": "mock" if mock else "real",
         "target": target,
         "planned_requests": len(plan),
+        "groups": selected_groups,
+        "history_mode": history_mode,
+        "task_mode": task_mode,
+        "tool_output_turns": sorted(set(tool_output_turns or [])),
+        "tool_output_tokens": tool_output_tokens,
+        "reasoning_effort": reasoning_effort,
     }
     if mock:
         api_key = "mock-key"
@@ -401,9 +552,17 @@ def run_experiment(
         for items in grouped.values():
             prefix_id = items[0]["prefix_id"]
             context = build_public_context(context_tokens, prefix_id)
+            tasks = EXTRACTION_TASKS if task_mode == "information-extraction" else TASKS
+            tool_turns = set(tool_output_turns or [])
+            tool_output = build_tool_output(tool_output_tokens) if tool_turns else ""
+            def user_content(turn: int) -> str:
+                content = tasks[turn - 1]
+                if turn in tool_turns:
+                    content += "\n\n" + tool_output
+                return content
             messages = [
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": f"{context}\n\n{TASKS[0]}"},
+                {"role": "user", "content": f"{context}\n\n{user_content(1)}"},
             ]
             previous_model = None
             switches = 0
@@ -423,7 +582,10 @@ def run_experiment(
                 native_model = native_model_id(env, model_key)
                 request_model = native_model if target == "direct" else MODEL_SPECS[model_key]["router_model"]
                 started = time.perf_counter()
-                result = transport(url, request_model, messages, api_key, timeout, max_tokens=max_tokens, temperature=temperature, stream=stream)
+                request_kwargs = {"max_tokens": max_tokens, "temperature": temperature, "stream": stream}
+                if reasoning_effort is not None:
+                    request_kwargs["reasoning_effort"] = reasoning_effort
+                result = transport(url, request_model, messages, api_key, timeout, **request_kwargs)
                 finished = time.perf_counter()
                 usage = result.get("usage")
                 metrics = result.get("usage_metrics") or extract_usage_metrics(usage)
@@ -440,8 +602,15 @@ def run_experiment(
                     expected_selected_model=MODEL_SPECS[model_key]["selected_model"] if target == "router" else None,
                     expected_decision=MODEL_SPECS[model_key]["decision"] if target == "router" else None,
                 )
-                transport_ok = result.get("http_status") == 200 and not result.get("error") and bool(result.get("content", "").strip())
-                ok = transport_ok and identity["status"] == "verified"
+                transport_success = result.get("http_status") == 200 and not result.get("error")
+                identity_verified = identity["status"] == "verified"
+                generation_complete = (
+                    result.get("done") is True
+                    and result.get("finish") == "stop"
+                    and bool(result.get("content", "").strip())
+                )
+                cache_observable = type(metrics.get("prompt_tokens")) is int and type(metrics.get("cached_tokens")) is int
+                ok = transport_success and identity_verified and generation_complete
                 switched = bool(ok and previous_model is not None and model_key != previous_model)
                 if switched:
                     switches += 1
@@ -471,6 +640,8 @@ def run_experiment(
                     "history_message_count": len(messages),
                     "prompt_sha256": hashlib.sha256(json.dumps(messages, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
                     "http_status": result.get("http_status"),
+                    "finish_reason": result.get("finish"),
+                    "done": result.get("done"),
                     "request_id": result.get("request_id"),
                     "request_url_path": result.get("request_url_path", "/step_plan/v1/chat/completions" if target == "direct" else "/v1/chat/completions"),
                     "router_selected_model": result.get("router_selected_model"),
@@ -483,9 +654,20 @@ def run_experiment(
                     "uncached_tokens": metrics["uncached_tokens"],
                     "completion_tokens": metrics["completion_tokens"],
                     "reasoning_tokens": metrics["reasoning_tokens"],
+                    "transport_success": transport_success,
+                    "identity_verified": identity_verified,
+                    "generation_complete": generation_complete,
+                    "cache_observable": cache_observable,
+                    "cache_hit_rate": metrics["cached_tokens"] / metrics["prompt_tokens"]
+                    if cache_observable and metrics.get("prompt_tokens") else None,
                     "first_reasoning_ms": result.get("first_reasoning_ms"),
                     "first_content_ms": result.get("first_content_ms", result.get("ttft_ms")),
                     "ttft_ms": result.get("ttft_ms"),
+                    "first_delta_ms": result.get("first_delta_ms"),
+                    "time_to_headers_ms": result.get("time_to_headers_ms"),
+                    "sse_first_data_ms": result.get("sse_first_data_ms"),
+                    "sse_last_data_ms": result.get("sse_last_data_ms"),
+                    "sse_data_span_ms": result.get("sse_data_span_ms"),
                     "total_latency_ms": result.get("total_latency_ms", result.get("latency_ms")),
                     "interval_since_previous_ms": round((started - previous_finished) * 1000, 3) if previous_finished else None,
                     "previous_model": previous_model,
@@ -499,9 +681,10 @@ def run_experiment(
                 handle.flush()
                 records.append(record)
                 if ok:
-                    messages.append({"role": "assistant", "content": result.get("content", "")})
                     if item["turn"] < 4:
-                        messages.append({"role": "user", "content": TASKS[item["turn"]]})
+                        assistant_content = FIXED_ASSISTANT[item["turn"] - 1] if history_mode == "fixed" else result.get("content", "")
+                        messages.append({"role": "assistant", "content": assistant_content})
+                        messages.append({"role": "user", "content": user_content(item["turn"] + 1)})
                     previous_model = model_key
                     previous_finished = finished
                     if metrics["prompt_tokens"] is not None:
@@ -549,11 +732,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=ROOT / "results")
     parser.add_argument("--run-id")
     parser.add_argument("--target", choices=["direct", "router"], default="direct")
+    parser.add_argument("--groups", help="comma-separated subset of A-F")
+    parser.add_argument("--history-mode", choices=["model", "fixed"], default="model")
+    parser.add_argument("--tool-output-turns", default="", help="comma-separated turn numbers")
+    parser.add_argument("--tool-output-tokens", type=int, default=1024)
+    parser.add_argument("--task-mode", choices=["reasoning", "information-extraction"], default="reasoning")
+    parser.add_argument("--reasoning-effort")
     args = parser.parse_args(argv)
+    tool_output_turns = [int(value) for value in args.tool_output_turns.split(",") if value.strip()]
     result = run_experiment(
         load_project_env(ROOT), args.out, context_tokens=args.context_tokens, repeats=args.repeats,
         policies=args.policies, stream=args.stream, mock=args.mock, dry_run=args.dry_run, run_id=args.run_id,
-        target=args.target,
+        target=args.target, groups=args.groups, history_mode=args.history_mode,
+        tool_output_turns=tool_output_turns, tool_output_tokens=args.tool_output_tokens,
+        task_mode=args.task_mode, reasoning_effort=args.reasoning_effort,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["status"] == "skipped_missing_env":

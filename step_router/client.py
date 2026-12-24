@@ -46,16 +46,23 @@ def usage_fields(usage):
     }
 
 
-def parse_stream(lines, start):
+def parse_stream(lines, start, collect_timing=False):
     model = finish = None
     reasoning_ms = content_ms = None
     usage = {}
     content_parts = []
     done = False
     error = None
+    first_data_at = None
+    last_data_at = None
     for raw in lines:
         if not raw.startswith(b"data:"):
             continue
+        if collect_timing:
+            now = perf_counter()
+            if first_data_at is None:
+                first_data_at = now
+            last_data_at = now
         data = raw[5:].strip()
         if data == b"[DONE]":
             done = True
@@ -95,6 +102,9 @@ def parse_stream(lines, start):
         "first_content_ms": content_ms,
         "ttft_ms": content_ms,
         "first_delta_ms": min(times, default=None),
+        "sse_first_data_ms": round((first_data_at - start) * 1000, 3) if collect_timing and first_data_at else None,
+        "sse_last_data_ms": round((last_data_at - start) * 1000, 3) if collect_timing and last_data_at else None,
+        "sse_data_span_ms": round((last_data_at - first_data_at) * 1000, 3) if collect_timing and first_data_at and last_data_at else None,
     }
 
 
@@ -122,11 +132,14 @@ def request_chat(
     max_tokens: int = 128,
     temperature: float = 0,
     stream: bool = False,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     payload = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": temperature}
     if stream:
         payload["stream"] = True
         payload["stream_options"] = {"include_usage": True}
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream" if stream else "application/json",
@@ -149,6 +162,7 @@ def request_chat(
     finish = None
     done = False
     error = None
+    parsed: dict[str, Any] = {}
     try:
         conn.request("POST", _request_path(url), body=json.dumps(payload).encode(), headers=headers)
         response = conn.getresponse()
@@ -158,7 +172,7 @@ def request_chat(
         if status != 200:
             error = f"HTTP {status}"
         elif stream:
-            parsed = parse_stream(response, started)
+            parsed = parse_stream(response, started, collect_timing=True)
             content = parsed["content"]
             usage = parsed["raw_usage"]
             response_model = parsed["returned_model"]
@@ -206,7 +220,10 @@ def request_chat(
         "first_reasoning_ms": first_reasoning_ms,
         "first_content_ms": ttft_ms,
         "ttft_ms": ttft_ms,
-        "first_delta_ms": min([v for v in (first_reasoning_ms, ttft_ms) if v is not None], default=None),
+        "first_delta_ms": parsed.get("first_delta_ms") if stream else None,
+        "sse_first_data_ms": parsed.get("sse_first_data_ms") if stream else None,
+        "sse_last_data_ms": parsed.get("sse_last_data_ms") if stream else None,
+        "sse_data_span_ms": parsed.get("sse_data_span_ms") if stream else None,
         "ttft_status": "observed" if ttft_ms is not None else "not_observed" if stream else "not_available_non_streaming",
         "time_to_headers_ms": headers_ms,
         "latency_ms": round((finished - started) * 1000, 2),
