@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+__pycache__/
+*.py[cod]
+.coverage
+.venv/
+results/
+.runtime/
+*.log
+.DS_Store
