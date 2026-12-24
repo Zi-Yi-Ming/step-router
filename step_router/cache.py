@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import re
 import statistics
 import time
 import uuid
@@ -15,7 +16,7 @@ from .client import request_chat
 from .env import load_project_env
 from .experiment import FLASH, STEP, TRACE, choose, summarize as legacy_summarize
 from .report import write_report as write_html_report
-from .settings import DEFAULT_ROUTER_BASE_URL, MODEL_SPECS, chat_url, native_model_id, resolve_api_key, step_plan_base_url
+from .settings import router_base_url, MODEL_SPECS, chat_url, native_model_id, resolve_api_key, step_plan_base_url
 from .telemetry import extract_usage_metrics
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -226,8 +227,8 @@ def _write_html(folder: Path, records: list[dict[str, Any]], metadata: dict[str,
         "version": "0.2.0",
         "run_id": metadata["run_id"],
         "command": "cache",
-        "target": "cache-mock" if metadata["run_type"] == "mock" else "cache-direct",
-        "planned": len(records),
+        "target": "cache-mock" if metadata["run_type"] == "mock" else "cache-" + metadata["target"],
+        "planned": metadata["planned_requests"],
         "size_k": max(1, metadata["context_tokens"] // 1024),
     }
     write_html_report(folder, meta, rows, legacy_summarize(rows))
@@ -276,6 +277,10 @@ def run_experiment(
     if target not in {"direct", "router"}:
         raise ValueError("target must be direct or router")
     run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:6]
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}", run_id):
+        raise ValueError("Choose a short, filename-safe run ID")
+    if context_tokens < 1 or repeats < 1:
+        raise ValueError("Context and repeat counts must be positive")
     plan = build_plan(context_tokens, repeats, run_id, policies=policies)
     if dry_run:
         return {"status": "dry_run", "run_id": run_id, "plan": plan}
@@ -306,7 +311,7 @@ def run_experiment(
     elif target == "direct":
         base_url = step_plan_base_url(env)
     else:
-        base_url = env.get("STEPTHESIS_ROUTER_BASE_URL", env.get("STEP_ROUTER_BASE_URL", DEFAULT_ROUTER_BASE_URL)).strip().rstrip("/")
+        base_url = router_base_url(env)
     url = chat_url(base_url)
     timeout = float(env.get("STEPTHESIS_TIMEOUT_SECONDS", "120"))
     max_tokens = int(env.get("STEPTHESIS_MAX_TOKENS", "64"))
@@ -365,7 +370,8 @@ def run_experiment(
                     "request_model": request_model,
                     "mock": mock,
                     "observed": not mock,
-                    "data_source": "mock" if mock else "step_plan_api",
+                    "target": target,
+                    "data_source": "mock" if mock else "router" if target == "router" else "step_plan_api",
                     "status": "ok" if ok else "error",
                     "ok": ok,
                     "reason": reason,

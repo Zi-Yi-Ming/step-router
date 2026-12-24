@@ -150,8 +150,7 @@ def request_chat(
         status = response.status
         response_headers = response.headers
         if status != 200:
-            raw = response.read().decode("utf-8", errors="replace")
-            error = f"HTTP {status}: {raw[:1000]}"
+            error = f"HTTP {status}"
         elif stream:
             parsed = parse_stream(response, started)
             content = parsed["content"]

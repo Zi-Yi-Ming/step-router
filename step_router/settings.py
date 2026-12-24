@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Mapping
 from urllib.parse import urlsplit
 
@@ -33,18 +34,29 @@ def chat_url(base_url: str) -> str:
 
 def step_plan_base_url(env: Mapping[str, str]) -> str:
     raw = env.get("STEP_PLAN_BASE_URL", DEFAULT_STEP_PLAN_BASE_URL).strip().rstrip("/")
-    parsed = urlsplit(raw)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("STEP_PLAN_BASE_URL must be an absolute http(s) URL")
-    if parsed.username or parsed.password:
-        raise ValueError("STEP_PLAN_BASE_URL must not contain user information")
-    if parsed.hostname == "api.stepfun.com" and parsed.path != "/step_plan/v1":
-        raise ValueError("Step Plan requests must use /step_plan/v1; paid API paths are rejected")
-    return raw
+    if raw == DEFAULT_STEP_PLAN_BASE_URL:
+        return raw
+    # Only the local integration harness uses HTTP, with a dummy value.
+    if resolve_api_key(env) == "validation-only" and raw in {
+        "http://127.0.0.1:18080/step_plan/v1",
+        "http://host.docker.internal:18080/step_plan/v1",
+    }:
+        return raw
+    raise ValueError("Step Plan requires " + DEFAULT_STEP_PLAN_BASE_URL)
 
 
 def resolve_api_key(env: Mapping[str, str]) -> str:
-    return env.get("STEP_PLAN_API_KEY", "").strip() or env.get("STEPTHESIS_API_KEY", "").strip()
+    return env.get("STEP_PLAN_API_KEY", "").strip()
+
+
+def router_base_url(env: Mapping[str, str]) -> str:
+    url = env.get("STEPTHESIS_ROUTER_BASE_URL", env.get("STEP_ROUTER_BASE_URL", DEFAULT_ROUTER_BASE_URL))
+    url = url.strip().rstrip("/")
+    if not re.fullmatch(r"https?://(?:127[.]0[.]0[.]1|localhost|\[::1\])(?::[0-9]{1,5})?/v1", url):
+        raise ValueError("Expected a loopback router endpoint ending in /v1")
+    if urlsplit(url).port == 0:
+        raise ValueError("Invalid router port")
+    return url
 
 
 def selected_model_keys(selected: str) -> list[str]:
@@ -57,4 +69,7 @@ def selected_model_keys(selected: str) -> list[str]:
 
 def native_model_id(env: Mapping[str, str], key: str) -> str:
     spec = MODEL_SPECS[key]
-    return env.get(spec["id_env"], spec["model_id"]).strip() or spec["model_id"]
+    value = env.get(spec["id_env"], spec["model_id"]).strip() or spec["model_id"]
+    if not re.fullmatch(r"[A-Za-z0-9_.:/-]+", value):
+        raise ValueError("Invalid provider model ID")
+    return value

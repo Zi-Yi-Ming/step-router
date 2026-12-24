@@ -15,7 +15,7 @@ def fmt(value, spec=""):
 def route(row):
     title = f"第 {row['turn']} 轮 · {row['model']}"
     label = "S" if row["model"] == STEP else "F"
-    return f'<span class="{label}" title="{title}">{label}</span>'
+    return f'<span class="{label}" title="{escape(title)}">{label}</span>'
 
 
 def write_report(folder, meta, rows, summary):
@@ -41,7 +41,7 @@ def write_report(folder, meta, rows, summary):
             <td>{item['ok']}/{item['requests']}</td></tr>""")
     details = []
     for r in rows:
-        values = [r["group"], r["turn"], r["model"], r.get("error", r["reason"]),
+        values = [r["group"], r["turn"], r["model"], r.get("error") or r["reason"],
                   r["prompt"], r["cached"], r["output"], r["first_reasoning_ms"],
                   r["first_content_ms"], r["elapsed_ms"]]
         details.append("<tr>" + "".join(f"<td>{fmt(v)}</td>" for v in values) + "</tr>")
@@ -63,7 +63,7 @@ def write_report(folder, meta, rows, summary):
         note = "按服务返回的缓存字段汇总。缺失或失败显示为横线，未完成的运行不宜跨组比较。"
     page = Template(Path(__file__).with_name("report.html").read_text(encoding="utf-8"))
     html = page.substitute(
-        mode=status, note=note, run=meta["run_id"], success=success,
+        mode=status, note=note, run=escape(meta["run_id"]), success=success,
         count=meta["planned"], rows="".join(groups), details="".join(details),
         size=meta["size_k"] or 8, s=list(RATES[STEP]), f=list(RATES[FLASH]),
     )

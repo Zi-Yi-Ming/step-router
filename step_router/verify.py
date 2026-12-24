@@ -10,7 +10,7 @@ from .client import request_chat
 from .env import load_project_env
 from .router import validate_config
 from .settings import (
-    DEFAULT_ROUTER_BASE_URL,
+    router_base_url,
     MODEL_SPECS,
     chat_url,
     native_model_id,
@@ -38,9 +38,10 @@ def _redact(text: str, secret: str) -> str:
     return text.replace(secret, "***REDACTED***") if secret else text
 
 
-def write_report(report: dict[str, Any], path: Path, api_key: str = "") -> None:
+def write_report(report: dict[str, Any], path: Path, api_key: str = "", router_key: str = "") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = _redact(json.dumps(report, ensure_ascii=False, indent=2), api_key)
+    text = _redact(text, router_key)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(text + "\n", encoding="utf-8")
     temporary.replace(path)
@@ -68,7 +69,8 @@ def run_verification(
         raise ValueError("mode must be both, direct, or router")
     keys = selected_model_keys(selected)
     api_key = resolve_api_key(env)
-    missing = [] if api_key else ["STEP_PLAN_API_KEY"]
+    router_key = env.get("STEP_ROUTER_API_KEY", "").strip()
+    missing = [] if api_key or mode == "router" else ["STEP_PLAN_API_KEY"]
     saved = _load_saved_models(result_path) if mode == "router" else {}
     report: dict[str, Any] = {
         "schema": "step_router.verification/v1",
@@ -107,7 +109,7 @@ def run_verification(
         return report
 
     base_url = step_plan_base_url(env)
-    router_base = env.get("STEPTHESIS_ROUTER_BASE_URL", env.get("STEP_ROUTER_BASE_URL", DEFAULT_ROUTER_BASE_URL)).strip().rstrip("/")
+    router_base = router_base_url(env) if mode != "direct" else None
     timeout = float(env.get("STEPTHESIS_TIMEOUT_SECONDS", "120"))
     max_tokens = int(env.get("STEPTHESIS_MAX_TOKENS", "128"))
     temperature = float(env.get("STEPTHESIS_TEMPERATURE", "0"))
@@ -127,7 +129,7 @@ def run_verification(
             })
             direct["checks"] = {
                 **direct.get("checks", {}),
-                "http_ok": direct["http_status"] == 200,
+                "http_ok": direct["http_status"] == 200 and not direct.get("error"),
                 "content_nonempty": bool(direct.get("content", "").strip()),
                 "marker_present": MARKER in direct.get("content", ""),
                 "expected_backend_model": direct["response_model"] == native_model,
@@ -138,7 +140,7 @@ def run_verification(
         router = None
         if mode in {"both", "router"}:
             router = request_chat(
-                chat_url(router_base), spec["router_model"], MESSAGES, api_key, timeout,
+                chat_url(router_base), spec["router_model"], MESSAGES, router_key, timeout,
                 extra_headers={"x-vsr-debug": "true", "x-vsr-probe": "1"},
                 max_tokens=max_tokens, temperature=temperature, stream=stream,
             )
@@ -152,7 +154,7 @@ def run_verification(
             })
             router["checks"] = {
                 **router.get("checks", {}),
-                "http_ok": router["http_status"] == 200,
+                "http_ok": router["http_status"] == 200 and not router.get("error"),
                 "content_nonempty": bool(router.get("content", "").strip()),
                 "marker_present": MARKER in router.get("content", ""),
                 "expected_backend_model": router["response_model"] == native_model,
@@ -189,7 +191,7 @@ def run_verification(
     if mode == "router" and any(key not in saved for key in keys):
         report["summary"]["reason"] = "direct_result_missing"
     report["finished_at"] = _now()
-    write_report(report, result_path, api_key)
+    write_report(report, result_path, api_key, router_key)
     return report
 
 

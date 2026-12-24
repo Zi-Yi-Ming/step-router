@@ -23,8 +23,8 @@ PLACEHOLDERS = ("__STEP_PLAN_BASE_URL__", "__STEP5_MODEL_ID__", "__STEP37_FLASH_
 def render_config(template_path: Path, output_path: Path, env: Mapping[str, str]) -> Path:
     base_url = step_plan_base_url(env)
     protocol = env.get("STEP_PLAN_PROTOCOL", urlsplit(base_url).scheme).strip() or urlsplit(base_url).scheme
-    if protocol not in {"http", "https"}:
-        raise ValueError("STEP_PLAN_PROTOCOL must be http or https")
+    if protocol != urlsplit(base_url).scheme:
+        raise ValueError("STEP_PLAN_PROTOCOL must match the endpoint scheme")
     text = template_path.read_text(encoding="utf-8")
     replacements = {
         "__STEP_PLAN_BASE_URL__": base_url,

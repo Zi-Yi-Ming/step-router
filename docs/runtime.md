@@ -75,6 +75,9 @@ Rules:
 - Docker receives the Key at runtime with `-e STEP_PLAN_API_KEY`.
 - Direct requests are restricted to `https://api.stepfun.com/step_plan/v1`.
 - Ordinary paid API paths are rejected.
+- Local verification uses only the optional `STEP_ROUTER_API_KEY` for the loopback gateway. The gateway reads its own provider key from its runtime environment.
+- Research keys and Step Plan keys are separate. The client does not fall back to `STEPTHESIS_API_KEY`.
+- The integration test uses a dummy key with a local mock server on port 18080.
 - Step Code credential files are never read.
 
 ## vLLM Semantic Router
