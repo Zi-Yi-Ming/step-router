@@ -1,6 +1,6 @@
 # Step Router
 
-English · [简体中文](README.zh-CN.md) · [Contributing](CONTRIBUTING.md)
+English · [简体中文](README.zh-CN.md) · [Runtime](docs/runtime.md) · [Experiment protocol](docs/experiment.md) · [Contributing](CONTRIBUTING.md)
 
 **When should a coding agent switch models if its current model already has a warm prompt cache?**
 
@@ -59,6 +59,20 @@ python -m step_router report path/to/cache-experiment.jsonl
 - Direct mode uses the Step Plan endpoint and `STEP_PLAN_API_KEY`. Keep secrets in environment variables or a local, ignored `.env` file. See [the example](.env.example).
 - Router mode expects a local gateway on port 8899 with static aliases `stepthesis/step5` and `stepthesis/step37-flash`. Verify its upstream configuration before sending requests.
 - `report` reads completed A–D traces locally. Use one JSONL row per turn, grouped in sequences of four. It never contacts a provider.
+
+## Local gateway
+
+Run the mock pipeline with `python -m step_router cache --mock --context-tokens 8192`. The optional Docker setup uses vLLM Semantic Router v0.5.0. The two aliases are static and `step-router-v2` currently selects Step 5. The Python experiment runner chooses the model in groups E and F.
+
+See [runtime setup](docs/runtime.md), [architecture](docs/architecture.md) and the [experiment protocol](docs/experiment.md) before running a live experiment.
+
+## Validation safeguards
+
+- Model identity is checked separately for the requested model, Router-selected model, and response model. Router responses must be `upstream`; invalid responses stop the run.
+- SSE `error` events fail the request even after partial content and `[DONE]`; dual-model runs reject identical provider model IDs before sending requests.
+- Cache reports distinguish planned, attempted, successful, and failed requests. Failed or incomplete runs retain raw records but suppress aggregate cache/token/latency metrics.
+- Router-only verification rejects missing or incompatible direct baselines before sending a request.
+- Docker integration uses a unique container name, owner label, dynamic ports, and temporary directories; it does not modify user runtime state.
 
 ## Development
 

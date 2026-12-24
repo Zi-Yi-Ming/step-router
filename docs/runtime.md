@@ -1,0 +1,180 @@
+# Step Router runtime
+
+[Project overview](../README.md) · [Architecture](architecture.md) · [Experiment protocol](experiment.md)
+
+**Cache-aware dynamic model routing for long-context LLM agents, built on vLLM Semantic Router.**
+
+Step Router is an independent research prototype for comparing `step-5` and `step-3.7-flash` under multi-turn, long-context agent workloads. It provides a lightweight offline policy lab, a single streaming API client, a reproducible cache experiment engine, and operational integration with the official vLLM Semantic Router `v0.5.0` image.
+
+No real model request is required for development or tests. Mock and dry-run modes are explicitly labeled and never presented as observations.
+
+## Quick start
+
+Python 3.12, standard library only:
+
+```bash
+python -m step_router demo
+python -m step_router decide --complexity 0.2 --prompt 31000 --step-cached 30000 --output 32
+python -m unittest discover -s tests -v
+```
+
+The demo writes an interactive HTML report under `results/demo-*/report.html`.
+
+## CLI
+
+Existing commands are preserved:
+
+```bash
+python -m step_router demo
+python -m step_router decide --help
+python -m step_router smoke --target direct
+python -m step_router smoke --target router
+python -m step_router probe --target direct --size-k 8
+python -m step_router probe --target router --size-k 8 --policies
+python -m step_router report path/to/cache-experiment.jsonl
+```
+
+`smoke` and `probe` are dry runs unless `--live` is supplied. Live calls are serial, do not follow redirects, do not retry automatically, and stop on the first failure.
+
+### Runtime commands
+
+The `verify` command without `--check-only` and the `cache` command without `--mock` or `--dry-run` make live calls when configured. They can use subscription quota. To test offline, use the commands marked below.
+
+```bash
+python -m step_router router validate
+python -m step_router router start
+python -m step_router router status
+python -m step_router router stop
+
+python -m step_router verify --check-only
+# Live connectivity checks
+python -m step_router verify --direct-only --model both --stream
+python -m step_router verify --router-only --model both --stream
+
+# Offline
+python -m step_router cache --dry-run --context-tokens 8192
+python -m step_router cache --mock --context-tokens 8192
+# Live experiments
+python -m step_router cache --target direct --context-tokens 8192 --repeats 1 --stream
+python -m step_router cache --target router --context-tokens 8192 --repeats 1 --stream
+```
+
+## Credentials
+
+Copy `.env.example` to `.env` and fill `STEP_PLAN_API_KEY`, or initialize it locally with hidden input:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/init_credentials.ps1
+```
+
+Rules:
+
+- Process environment variables override `.env`.
+- `.env` and `.env.*` are ignored by Git.
+- Keys are never written to YAML, command arguments, reports, or logs.
+- Docker receives the Key at runtime with `-e STEP_PLAN_API_KEY`.
+- Direct requests are restricted to `https://api.stepfun.com/step_plan/v1`.
+- Ordinary paid API paths are rejected.
+- Local verification uses only the optional `STEP_ROUTER_API_KEY` for the loopback gateway. The gateway reads its own provider key from its runtime environment.
+- Research keys and Step Plan keys are separate. The client does not fall back to `STEPTHESIS_API_KEY`.
+- The integration test uses a dummy key with a local mock server on port 18080.
+- Step Code credential files are never read.
+
+## vLLM Semantic Router
+
+The project uses the official stable runtime:
+
+- CLI: `vllm-sr 0.5.0`
+- Image: `ghcr.io/vllm-project/semantic-router/vllm-sr:v0.5.0`
+- Audited upstream checkout commit: `c0f9cd78f2b98a755d35aed97d2bb61c5aa4eadf`
+- Audited remote `main`: `d7b6cb690ede3902d5ed486abf032c503b86a9d7`
+
+The upstream source tree is not copied into this repository. `config/router.yaml` is a canonical v0.5 template rendered to `config/router.runtime.yaml` at runtime.
+
+Static entrypoints:
+
+- `stepthesis/step5` → `step5-static` → `step-5`
+- `stepthesis/step37-flash` → `flash-static` → `step-3.7-flash`
+- `step-router-v2` → default recipe, currently fixed to Step 5 until semantic routing is introduced
+
+Router offline validation requires `vllm-sr` on `PATH`, a repository-local virtual environment, or `VLLM_SR_BIN`:
+
+```bash
+VLLM_SR_BIN=/path/to/vllm-sr python -m step_router router validate
+```
+
+## Experiment groups
+
+| Group | Policy | Four-turn trajectory |
+| --- | --- | --- |
+| A | Always Step 5 | S S S S |
+| B | Always Flash | F F F F |
+| C | Switch out and back | S S F S |
+| D | Alternate | S F S F |
+| E | Preset per-turn complexity | S F F S |
+| F | Complexity threshold + prefix-cost estimate | dynamic |
+
+E and F are research prototypes. No classifier is trained and no performance advantage is claimed.
+
+## Cache experiment
+
+`step_router.cache` is the single cache experiment engine used by `cache` and `probe --live`.
+
+Features:
+
+- 8K, 16K, 32K, and 64K context targets;
+- configurable repeats;
+- deterministic public context and independent prefix IDs per group/repeat;
+- append-only history with stable serialization;
+- serial execution and recorded request intervals;
+- direct or Router target;
+- mock and dry-run modes;
+- JSONL, CSV, Markdown, and HTML reports.
+
+Overall cache hit rate is:
+
+```text
+sum(cached_tokens) / sum(prompt_tokens)
+```
+
+It is not the arithmetic mean of per-request hit rates. Missing cache fields remain `null`; latency is never used to invent a cache hit.
+
+See [docs/experiment.md](experiment.md) for the full protocol and metric definitions.
+
+## Architecture
+
+See [docs/architecture.md](architecture.md) for module boundaries, data flow, schema, and security model.
+
+## Tests and integration
+
+```bash
+python -m unittest discover -s tests -v
+python -m compileall -q step_router scripts tests
+python -m step_router router validate
+python scripts/integration_mock.py
+```
+
+`integration_mock.py` starts a local mock Step Plan backend and the real Router container, verifies both static entrypoints, SSE, authorization propagation, model selection, and `/step_plan/v1` path preservation, then cleans up the container and runtime config.
+
+## Security and ignored artifacts
+
+Never commit:
+
+- `.env` or any API Key;
+- real request/response logs;
+- `results/` artifacts;
+- `config/router.runtime.yaml`;
+- upstream source checkouts;
+- model weights;
+- Docker temporary files.
+
+The repository contains no credentials and no real experiment results.
+
+## Known limitations
+
+- Native Windows cannot run `vllm-sr serve`; the project runs the supported Router image directly through Docker.
+- The management API is not published by the default container command, avoiding host port 8080 conflicts.
+- Non-streaming requests cannot provide true TTFT.
+- Cache statistics are provider-specific and may be absent.
+- E/F policies use preset complexity and prefix-length estimates, not learned classifications.
+- The current `step-router-v2` entrypoint is a fixed Step 5 baseline, not a dynamic router yet.

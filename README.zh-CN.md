@@ -1,6 +1,6 @@
 # Step Router
 
-[English](README.md) · 简体中文 · [贡献指南](CONTRIBUTING.md)
+[English](README.md) · 简体中文 · [运行环境](docs/runtime.md) · [实验方案](docs/experiment.md) · [贡献指南](CONTRIBUTING.md)
 
 一个编程助手已经用 Step 5 读过几万 token 的代码。下一轮只需要解释一段测试日志。此时切换到 Step 3.7 Flash，节省的输出费用能否抵消重新处理历史的成本？
 
@@ -48,6 +48,12 @@ python -m step_router report path/to/cache-experiment.jsonl
 
 每组按四轮顺序提交，轮次从 1 开始，重复实验重新计数。全为 skipped_missing_env 时只提示 PENDING。混合状态、标明 mock 的记录、不完整序列与不支持的字段结构会停止导入。导入文件的来源无法独立验证。真实文件如果采用不同的字段名，请在 `step_router/importer.py` 里补映射，并用脱敏样本添加测试。
 
+## 本地网关
+
+运行 `python -m step_router cache --mock --context-tokens 8192` 可以离线检查实验流程。两个模型入口均使用静态配置，`step-router-v2` 默认指向 Step 5。E、F 组的动态选择由 Python 实验程序完成。
+
+请先阅读[运行说明](docs/runtime.md)。配置凭据后，`cache` 需要指定 `--dry-run` 或 `--mock` 才能离线使用，`verify` 需要指定 `--check-only`。
+
 ## 可选的真实接入
 
 已有本地采集结果时优先导入。下列命令默认只打印计划。只有显式添加 `--live` 才会发送请求，使用相应的订阅额度。
@@ -62,7 +68,7 @@ python -m step_router probe --target router --size-k 8 --policies
 - 直调固定使用 `https://api.stepfun.com/step_plan/v1/chat/completions`。优先读取进程变量 STEP_PLAN_API_KEY，其次是本仓库根目录的 .env，最后可在交互终端隐藏输入。不会写回密钥或自动回退到普通付费 API。
 - 本地模式只连接 `http://127.0.0.1:8899/v1/chat/completions`，使用 `stepthesis/step5` 和 `stepthesis/step37-flash` 两个入口。请先启动已配置 Step Plan 的 Router。仅当网关需要单独认证时设置 STEP_ROUTER_API_KEY。上游地址、计费和路由行为由你的网关配置控制，客户端无法替它保证。
 - smoke 默认每个端点各请求两个模型，共 4 次。指定单个端点时为 2 次。使用独立的会话 ID 检查流式响应和返回模型。Router 记录可获得的 selected model、decision 和 response path。
-- probe 默认向一个端点串行发出 16 次请求。可选 1、8、16、32、64 K 规模，按代码行数近似生成。以模型实际返回的 prompt_tokens 为准。每轮最大输出设置为 256。添加 --policies 会扩展为 24 次。每次启动都使用新的运行 ID，重复运行会再次消耗额度。
+- probe 默认向一个端点串行发出 16 次请求。可选 1、8、16、32、64 K 规模，按字符数近似生成。以模型实际返回的 prompt_tokens 为准。输出上限可用 `STEPTHESIS_MAX_TOKENS` 调整。添加 --policies 会扩展为 24 次。每次启动都使用新的运行 ID，重复运行会再次消耗额度。
 - 不跟随重定向，不自动重试，首次失败即停止，保留已完成的逐轮记录。禁止提交 .env、原始凭据及真实响应日志。
 
 ## 实验设计
@@ -76,9 +82,17 @@ python -m step_router probe --target router --size-k 8 --policies
 | E | 按预置难度分流 | S F F S |
 | F | 难度门槛 + 前缀成本估计 | 每轮选择 |
 
-各组的首条消息使用独立标识，组内仅追加统一的历史消息。上一轮的回答被固定成 OK，使模型输出差异不会改变下一轮输入。E 和 F 使用同一组预设难度分数。F 以模型上一次看到的输入长度估计可复用量，未考虑缓存驱逐或副本变化。估计值单独存放，绝不填入观测字段。该实验测量缓存行为，不证明模型回答质量、路由优越性或真实 Agent 任务成功率。
+各组的首条消息使用独立标识，组内仅追加统一的历史消息。离线演示使用固定回复。在线实验会追加上轮的真实回答，分析组间差异时需考虑回答长度和内容的变化。E 和 F 使用同一组预设难度分数。F 以模型上一次看到的输入长度估计可复用量，未考虑缓存驱逐或副本变化。估计值单独存放，绝不填入观测字段。该实验测量缓存行为，不证明模型回答质量、路由优越性或真实 Agent 任务成功率。
 
 在线探测和离线模拟均按运行创建独立目录。run.json 记录实验参数，turns.jsonl 记录每轮指标，summary.csv 和 report.html 展示汇总。导入只生成后两项。命中率使用总命中量除以总输入量，失败或缺失数据的组显示为空。首个推理片段、首个正文片段（ttft_ms）、首个任意有效片段（first_delta_ms）和端到端耗时分别记录。字段含义参见 [Chat Completions API](https://platform.stepfun.com/docs/zh/api-reference/chat/chat-completion-create)。
+
+## 验收保护
+
+- 分别校验请求模型、Router 选中模型和响应模型；Router 响应必须来自 `upstream`，身份不符立即停止。
+- SSE 返回 `error` 事件时，即使已有部分正文和 `[DONE]` 也判定失败；双模型实验在请求前拒绝相同的 provider model ID。
+- 报告区分 planned、attempted、successful 和 failed。失败或不完整的运行保留原始记录，但不发布汇总缓存、Token 或延迟指标。
+- `router-only` 在发请求前检查直调基线；缺失或参数不兼容时直接拒绝，避免无效消耗额度。
+- Docker 集成测试使用唯一容器名、owner label、动态端口和临时目录，不修改用户运行态。
 
 ## 下一步
 

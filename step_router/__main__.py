@@ -14,6 +14,7 @@ from .experiment import (
 )
 from .report import write_report
 from .importer import load_rows
+from . import cache, router, verify
 
 
 def plan(cmd, target, policies):
@@ -115,6 +116,12 @@ def import_report(argv):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["router"]:
+        return router.main(argv[1:])
+    if argv[:1] == ["verify"]:
+        return verify.main(argv[1:])
+    if argv[:1] == ["cache"]:
+        return cache.main(argv[1:])
     if argv[:1] == ["report"]:
         return import_report(argv[1:])
     if argv[:1] == ["decide"]:
@@ -150,6 +157,21 @@ def main(argv=None):
             print("Credential unavailable. Check .env or process variables.",
                   type(exc).__name__, file=sys.stderr)
             return 2
+    if args.cmd == "probe" and args.live:
+        probe_env = client.load_project_env(Path.cwd())
+        if target == "direct":
+            probe_env["STEP_PLAN_API_KEY"] = keys["direct"]
+        else:
+            probe_env["STEP_ROUTER_API_KEY"] = keys["router"]
+        result = cache.run_experiment(
+            probe_env, args.out,
+            context_tokens=args.size_k * 1024, repeats=1, policies=args.policies,
+            stream=True, target=target,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if result["status"] == "skipped_missing_env":
+            return 2
+        return 1 if result["status"] == "failed" else 0
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_id = f"{stamp}-{secrets.token_hex(5)}"
     folder = args.out / f"{args.cmd}-{run_id}"

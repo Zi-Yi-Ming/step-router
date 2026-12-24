@@ -40,6 +40,25 @@ class ImportTests(unittest.TestCase):
         html, = self.path.parent.glob("*/report.html")
         self.assertIn("来源未核验", html.read_text(encoding="utf-8"))
 
+    def test_import_stepthesis_v2_records(self):
+        rows = [dict(
+            group="C", model=model, request_model=native, turn=turn,
+            status="ok", observed=True, data_source="step_plan_api",
+            usage={"prompt_tokens": 100, "completion_tokens": 10,
+                   "prompt_tokens_details": {"cached_tokens": cached}},
+            total_latency_ms=12.5, ttft_ms=4.0,
+        ) for turn, (model, native, cached) in enumerate(zip(
+            ["step5", "step5", "step37-flash", "step5"],
+            ["step-5", "step-5", "step-3.7-flash", "step-5"],
+            [0, 80, 0, 80],
+        ), start=1)]
+        self.write(rows)
+        parsed, skipped = load_rows(self.path)
+        self.assertFalse(skipped)
+        self.assertEqual(len(parsed), 4)
+        self.assertEqual(parsed[-1]["cached"], 80)
+        self.assertEqual(parsed[-1]["elapsed_ms"], 12.5)
+
     def test_mock_mixed_and_invalid_rows(self):
         row = dict(group="A", model="step-5", prompt_tokens=20)
         for rows in ([row], [dict(row, mode="mock")] * 4,

@@ -78,11 +78,29 @@ class ClientTests(unittest.TestCase):
         self.assertEqual((data["cached"], data["reasoning"]), (80, 6))
         self.assertNotIn("hidden", json.dumps(data))
 
+    def test_stream_error_event_after_content_is_not_success(self):
+        lines = [
+            b'data: {"model":"step-5","choices":[{"delta":{"content":"partial"}}]}',
+            b'data: {"error":{"message":"server error"}}',
+            b'data: [DONE]',
+        ]
+        data = client.parse_stream(lines, 0)
+        self.assertIn("server error", data["error"])
+        self.assertEqual(data["content"], "partial")
+
     def test_missing_or_invalid_cache_is_not_zero(self):
         for val in (None, -1, 101, False):
             data = client.usage_fields({"prompt_tokens": 100,
                                         "prompt_tokens_details": {"cached_tokens": val}})
             self.assertIsNone(data["cached"])
+
+    @patch("step_router.client.http.client.HTTPSConnection")
+    def test_connection_error_is_safe(self, conn):
+        conn.return_value.request.side_effect = OSError("down")
+        data = client.call("direct", STEP, [], "test", "test-key")
+        self.assertFalse(data["ok"])
+        self.assertIsNone(data["status"])
+        self.assertEqual(data["error"], "OSError")
 
     @patch("step_router.client.http.client.HTTPSConnection")
     def test_plan_only_and_no_redirect(self, conn):
@@ -98,7 +116,8 @@ class ClientTests(unittest.TestCase):
     @patch("step_router.client.http.client.HTTPConnection")
     def test_router_path_and_identity(self, conn):
         instance = connect(conn, model=ALIAS[FLASH], headers={
-            "x-vsr-selected-model": "step37-flash", "x-vsr-selected-decision": "flash-static"})
+            "x-vsr-selected-model": "step37-flash", "x-vsr-selected-decision": "flash-static",
+            "x-vsr-response-path": "upstream"})
         data = client.call("router", FLASH, [], "test-session", "")
         self.assertTrue(data["ok"])
         self.assertEqual(instance.request.call_args.args[1], "/v1/chat/completions")
@@ -140,7 +159,9 @@ class CliTests(unittest.TestCase):
             self.assertEqual(conn.call_count, 1)
             path, = Path(tmp).glob("*/turns.jsonl")
             self.assertNotIn("test-key", path.read_text())
-            self.assertEqual(json.loads(path.read_text())["status"], 401)
+            record = json.loads(path.read_text())
+            self.assertEqual(record["http_status"], 401)
+            self.assertEqual(record["status"], "error")
 
 
 if __name__ == "__main__":
