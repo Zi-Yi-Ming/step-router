@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Step Router · 缓存与路由实验</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f8;color:#17233a;font:15px/1.6 system-ui,"Microsoft Yahei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1130px;padding:26px 28px 44px;margin:auto}header,.row,.brand,.key,.track,.gauge{display:flex;align-items:center}header,.row,.gauge{justify-content:space-between}
+header{border-bottom:1px solid #d9dfe6;padding-bottom:20px}.brand{gap:12px;font-size:20px;font-weight:750;letter-spacing:-.7px}
+.badge,.S,.F{border-radius:6px;font:bold 13px/26px monospace;text-align:center}.badge{padding:1px 10px;background:#fff1cb;color:#845507}
+h1{font-size:clamp(26px,4vw,38px);letter-spacing:-1px;margin:30px 0 6px;line-height:1.3}h2{font-size:18px;margin:0}p{margin:5px 0;color:#546277;font-size:14px}
+section,details{background:white;border:1px solid #dbe1ea;border-radius:14px;margin-top:20px;overflow:hidden}
+.row{gap:12px;flex-wrap:wrap}.top{padding:20px 24px}.key{gap:8px;font-size:13px}.S,.F{display:inline-block;width:28px}.S{background:#e2eaff;color:#244fb6}.F{background:#d4f3eb;color:#006653}
+.scroll{overflow-x:auto}table{border-collapse:collapse;white-space:nowrap;width:100%;text-align:right;font-size:14px}th,td{padding:13px 18px;border-top:1px solid #ebeff3}thead th{font-weight:550;background:#f6f8fb;color:#626f82;font-size:12px}
+td:first-child,th:first-child,th:nth-child(2){text-align:left;padding-left:24px}td:last-child,th:last-child{padding-right:24px}tbody tr:hover{background:#f6f9ff}
+.track{gap:5px}.gauge{min-width:145px;gap:15px}.gauge div{height:7px;min-width:75px;border-radius:5px;background:#e7edf3;overflow:hidden;flex:1}i{display:block;background:#3365d3;height:100%}
+.note,footer{font-size:12px;color:#607089}.note{padding:13px 24px;border-top:1px solid #ebeff3}
+.lab{display:grid;grid-template-columns:1fr 1fr;gap:40px;padding:24px}.control{padding-top:13px}input{display:block;margin:6px 0;width:100%;accent-color:#245bd1;cursor:pointer}
+label,output{font-size:14px;font-weight:550}output{color:#2356bd}.result{padding:20px 24px;background:#152944;border-radius:10px;color:white;align-self:stretch;display:flex;flex-direction:column;justify-content:center}
+.result p{color:#bbcde3;font-size:13px}.result strong{font-size:25px;margin:3px 0 10px}.cost{font-size:14px;margin:4px 0}.cost b{font-family:monospace;font-size:16px}
+summary{padding:15px 24px;cursor:pointer;font-weight:600}footer{margin-top:18px;overflow-wrap:anywhere}.stats{font:13px monospace;color:#55657c}
+@media(max-width:730px){main{padding:18px 12px}.lab{grid-template-columns:1fr;gap:16px;padding:18px}.top{padding:16px}th,td{padding:10px}td:first-child,th:first-child{padding-left:14px}.badge{font-size:11px}.brand{font-size:17px}.gauge{min-width:112px}.row{gap:6px}.stats{font-size:12px}}
+</style>
+<main>
+<header><div class="brand"><svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="9" fill="#152944"/><path d="M7 17H14L21 10H27M14 17L21 24H27" fill="none" stroke="white" stroke-width="2.5"/><circle cx="26" cy="10" r="3" fill="#85aaff"/><circle cx="26" cy="24" r="3" fill="#56e3bd"/></svg>Step Router</div><span class="badge">$mode</span></header>
+<h1>换模型，能省下多少？</h1>
+<p>$note</p>
+<section>
+<div class="row top"><h2>路由轨迹与前缀复用</h2><div class="key"><span class="S">S</span>Step 5　<span class="F">F</span>3.7 Flash</div><span class="stats">$success / $count 完成</span></div>
+<div class="scroll"><table><thead><tr><th>策略</th><th>调用顺序</th><th>切换</th><th>输入命中率</th><th>未命中 tokens</th><th>估算费用 ¥</th><th>成功</th></tr></thead><tbody>$rows</tbody></table></div>
+<div class="note">命中率按总命中量除以总输入量计算。费用按公开 API 单价估算，包含输出，与订阅额度分别统计。</div>
+</section>
+<section class="lab">
+<div><h2>下一轮，留在 Step 5 还是切到 Flash？</h2>
+<p>假设两者均能完成任务，Flash 处于冷启动状态。拖动滑块独立试算。</p>
+<div class="control"><div class="row"><label for="prefix">Step 5 已缓存前缀</label><output id="prefixLabel"></output></div>
+<input id="prefix" type="range" min="0" max="64" value="$size"></div>
+<div class="control"><div class="row"><label for="tokens">预计输出长度</label><output id="outputLabel"></output></div>
+<input id="tokens" type="range" min="0" max="2048" value="32" step="16"></div></div>
+<div class="result" aria-live="polite"><p>仅按估算费用选择 · 本轮新增 128 tokens</p><strong id="pick">—</strong>
+<div class="row cost">Step 5 <b id="stepCost"></b></div><div class="row cost">Step 3.7 Flash <b id="flashCost"></b></div>
+<p id="diff"></p></div>
+</section>
+<details><summary>逐轮记录与首字延迟</summary><div class="scroll"><table>
+<thead><tr><th>组别</th><th>轮次</th><th>模型</th><th>依据或错误</th><th>输入</th><th>命中</th><th>输出</th><th>首个推理 ms</th><th>首个正文 ms</th><th>总耗时 ms</th></tr></thead><tbody>$details</tbody>
+</table></div></details>
+<footer>Step Router · 独立研究原型 · $run<br>固定轨迹只测试缓存行为，未评估回答质量。下方试算不会改变上方实验数据。</footer>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const ratesS = $s, ratesF = $f;
+function recalc() {
+  const p = +byId('prefix').value * 1024, o = +byId('tokens').value;
+  const s = (ratesS[0]*128 + ratesS[1]*p + ratesS[2]*o)/1e6;
+  const f = (ratesF[0]*(128+p) + ratesF[2]*o)/1e6;
+  const money = x => '¥' + x.toFixed(5);
+  byId('prefixLabel').textContent = p.toLocaleString() + ' tokens';
+  byId('outputLabel').textContent = o + ' tokens';
+  byId('pick').textContent = s <= f ? '留在 Step 5' : '切到 Flash';
+  byId('stepCost').textContent = money(s);
+  byId('flashCost').textContent = money(f);
+  byId('diff').textContent = '单次预计节省 ' + money(Math.abs(s-f));
+}
+document.querySelectorAll('input').forEach(el => el.addEventListener('input', recalc));
+recalc();
+</script>
+</html>
