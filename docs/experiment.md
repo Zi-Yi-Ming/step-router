@@ -17,6 +17,8 @@ Observe how model switching interacts with prefix-cache reuse, token usage, TTFT
 
 E and F use the same preset complexity labels. F estimates reusable prefix length from the previous prompt seen by each model. Estimates never replace observed cache fields.
 
+The provider model ID check is based on the logical models in the complete request plan. A or B alone may use the same provider ID for both configured models; any plan containing both logical models, including `A,B`, `B,A`, C, D, E, or F, rejects identical provider IDs before transport is called.
+
 ## Context and history
 
 - Default first round: approximately 8K tokens.
@@ -33,9 +35,17 @@ E and F use the same preset complexity labels. F estimates reusable prefix lengt
 - Requests are serial.
 - Output is capped at 64 tokens by default for cache runs.
 
-`--groups` selects a comma-separated subset such as `A,C`; the default remains A–D, or A–F with `--policies`. `--reasoning-effort` is forwarded only when supplied and is otherwise omitted from the request payload.
+`--groups` selects a comma-separated subset such as `A,C`; each item must be one single group name from A–F. Empty items and multi-character substrings such as `AB` are rejected before any request. The default remains A–D, or A–F with `--policies`.
+
+`--reasoning-effort` is forwarded only when supplied and is otherwise omitted from the request payload. Step 5 accepts `low`, `medium`, `high`, `xhigh`, and `max`; Step 3.7 Flash accepts `low`, `medium`, and `high`. A mixed-model plan accepts only the intersection of the selected models' supported values. See the [Chat Completions API reference](https://platform.stepfun.com/docs/zh/api-reference/chat/chat-completion-create).
 
 For replay and input audits, each request record includes `prefix_id`, `history_message_count`, `prompt_sha256`, `previous_model`, and `interval_since_previous_ms`. The prompt hash covers the full serialized message list, including the fixed system message.
+
+### F-group input and cache estimates
+
+Before an F-group routing decision, the engine estimates the current input length independently of the current request's usage. The first turn uses a lightweight character-based estimate. Later turns start from the previous request's observed `prompt_tokens` and add an estimate for only the newly appended assistant and user messages. This includes newly inserted tool output without recounting tool output already present in history.
+
+The reusable-prefix estimate remains separate: it uses the previous observed prompt length for the same logical model, bounded by the estimated current input length. F-group records persist `estimated_input_tokens`, `estimated_input_delta_tokens`, `input_estimate_method`, `estimated_cached_tokens`, and `cache_estimate_method`. The current request's real usage is never used to make its own routing decision.
 
 ## Metrics
 
@@ -99,6 +109,8 @@ results/cache-<run-id>/
 ```
 
 `turns.jsonl` contains one canonical record per request. `summary.csv` contains overall and per-group aggregates, including TTFT and latency P50/P95. The HTML report is interactive and contains no response text or credentials.
+
+The dry-run result and `run.json` record the effective non-sensitive configuration: target, selected groups, history mode, task mode, tool-output turns and size, reasoning effort, streaming, maximum output tokens, and temperature. API keys are never recorded.
 
 ## Reproducibility
 

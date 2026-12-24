@@ -71,8 +71,11 @@ FIXED_SNIPPETS = [
 def normalize_groups(groups: str | None, policies: bool) -> list[str]:
     if groups is None:
         return list("ABCDEF") if policies else list("ABCD")
-    selected = [group.strip().upper() for group in groups.split(",") if group.strip()]
-    if not selected or any(group not in "ABCDEF" for group in selected):
+    parts = groups.split(",")
+    if any(not part.strip() for part in parts):
+        raise ValueError("groups must be a comma-separated subset of A-F")
+    selected = [part.strip().upper() for part in parts]
+    if any(group not in {"A", "B", "C", "D", "E", "F"} for group in selected):
         raise ValueError("groups must be a comma-separated subset of A-F")
     return list(dict.fromkeys(selected))
 
@@ -140,6 +143,49 @@ def build_public_context(target_tokens: int, prefix_id: str) -> str:
         length += len(block)
         index += 1
     return "".join(parts)
+
+
+def _plan_model_keys(plan: list[dict[str, Any]]) -> set[str]:
+    keys: set[str] = set()
+    for item in plan:
+        model = item["model"]
+        if model in {"step5", STEP}:
+            keys.add("step5")
+        elif model in {"step37-flash", FLASH}:
+            keys.add("step37-flash")
+        elif model == "dynamic":
+            keys.update(MODEL_SPECS)
+        else:
+            raise ValueError(f"unknown planned model: {model}")
+    return keys
+
+
+def _validate_reasoning_effort(reasoning_effort: str | None, model_keys: set[str]) -> None:
+    if reasoning_effort is None:
+        return
+    if not isinstance(reasoning_effort, str):
+        raise ValueError("reasoning_effort must be a string")
+    allowed = set.intersection(*(set(MODEL_SPECS[key]["reasoning_efforts"]) for key in model_keys))
+    if reasoning_effort not in allowed:
+        raise ValueError(
+            f"reasoning_effort must be one of {', '.join(sorted(allowed))} for the selected models"
+        )
+
+
+def _estimate_messages_tokens(messages: list[dict[str, str]]) -> int:
+    return sum(max(1, (len(message.get("content", "")) + 3) // 4) + 4 for message in messages)
+
+
+def _estimate_input_tokens(
+    messages: list[dict[str, str]],
+    previous_prompt_tokens: int | None,
+    previous_message_count: int,
+) -> tuple[int, int, str]:
+    if previous_prompt_tokens is None:
+        estimated = _estimate_messages_tokens(messages)
+        return estimated, estimated, "message_chars_div_4"
+    appended = _estimate_messages_tokens(messages[previous_message_count:])
+    return previous_prompt_tokens + appended, appended, "previous_prompt_plus_appended_messages"
 
 
 def _mean(values: list[float]) -> float | None:
@@ -491,16 +537,32 @@ def run_experiment(
     if context_tokens < 1 or repeats < 1:
         raise ValueError("Context and repeat counts must be positive")
     selected_groups = normalize_groups(groups, policies)
-    uses_both_models = any(group not in {"A", "B"} for group in selected_groups)
-    if uses_both_models and native_model_id(env, "step5") == native_model_id(env, "step37-flash"):
-        raise ValueError("STEP5_MODEL_ID and STEP37_FLASH_MODEL_ID must differ for dual-model experiments")
     plan = build_plan(
         context_tokens, repeats, run_id, policies=policies, groups=groups,
         task_mode=task_mode, tool_output_turns=tool_output_turns,
         tool_output_tokens=tool_output_tokens,
     )
+    model_keys = _plan_model_keys(plan)
+    if len(model_keys) > 1 and native_model_id(env, "step5") == native_model_id(env, "step37-flash"):
+        raise ValueError("STEP5_MODEL_ID and STEP37_FLASH_MODEL_ID must differ for dual-model experiments")
+    _validate_reasoning_effort(reasoning_effort, model_keys)
+    timeout = float(env.get("STEPTHESIS_TIMEOUT_SECONDS", "120"))
+    max_tokens = int(env.get("STEPTHESIS_MAX_TOKENS", "64"))
+    temperature = float(env.get("STEPTHESIS_TEMPERATURE", "0"))
+    config = {
+        "target": target,
+        "groups": selected_groups,
+        "history_mode": history_mode,
+        "task_mode": task_mode,
+        "tool_output_turns": sorted(set(tool_output_turns or [])),
+        "tool_output_tokens": tool_output_tokens,
+        "reasoning_effort": reasoning_effort,
+        "stream": stream,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
     if dry_run:
-        return {"status": "dry_run", "run_id": run_id, "plan": plan}
+        return {"status": "dry_run", "run_id": run_id, "config": config, "plan": plan}
     output_dir.mkdir(parents=True, exist_ok=True)
     folder = output_dir / f"cache-{run_id}"
     metadata = {
@@ -510,16 +572,9 @@ def run_experiment(
         "context_tokens": context_tokens,
         "repeats": repeats,
         "policies": policies,
-        "stream": stream,
         "run_type": "mock" if mock else "real",
-        "target": target,
         "planned_requests": len(plan),
-        "groups": selected_groups,
-        "history_mode": history_mode,
-        "task_mode": task_mode,
-        "tool_output_turns": sorted(set(tool_output_turns or [])),
-        "tool_output_tokens": tool_output_tokens,
-        "reasoning_effort": reasoning_effort,
+        **config,
     }
     if mock:
         api_key = "mock-key"
@@ -536,9 +591,6 @@ def run_experiment(
     else:
         base_url = router_base_url(env)
     url = chat_url(base_url)
-    timeout = float(env.get("STEPTHESIS_TIMEOUT_SECONDS", "120"))
-    max_tokens = int(env.get("STEPTHESIS_MAX_TOKENS", "64"))
-    temperature = float(env.get("STEPTHESIS_TEMPERATURE", "0"))
     transport = transport or (_mock_transport if mock else request_chat)
     folder.mkdir(parents=True, exist_ok=False)
     (folder / "run.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -568,11 +620,15 @@ def run_experiment(
             switches = 0
             previous_finished = None
             seen_logical: dict[str, int] = {}
-            estimate = context_tokens
+            previous_prompt_tokens: int | None = None
+            previous_message_count = 0
             for item in items:
                 index = item["turn"] - 1
+                estimated_input_tokens, estimated_input_delta_tokens, input_estimate_method = _estimate_input_tokens(
+                    messages, previous_prompt_tokens, previous_message_count,
+                )
                 if item["group"] in {"E", "F"}:
-                    decision = choose(item["group"], index, estimate, seen_logical)
+                    decision = choose(item["group"], index, estimated_input_tokens, seen_logical)
                     model_key = "step5" if decision.model == STEP else "step37-flash"
                     reason = decision.reason
                 else:
@@ -614,7 +670,7 @@ def run_experiment(
                 switched = bool(ok and previous_model is not None and model_key != previous_model)
                 if switched:
                     switches += 1
-                predicted = seen_logical.get(policy_model, 0) if item["group"] == "F" else None
+                predicted = min(estimated_input_tokens, seen_logical.get(policy_model, 0)) if item["group"] == "F" else None
                 record = {
                     "schema": "step_router.cache-request/v1",
                     "run_id": run_id,
@@ -673,6 +729,11 @@ def run_experiment(
                     "previous_model": previous_model,
                     "model_switched": switched,
                     "model_switch_count": switches,
+                    "estimated_input_tokens": estimated_input_tokens,
+                    "estimated_input_delta_tokens": estimated_input_delta_tokens,
+                    "input_estimate_method": input_estimate_method,
+                    "estimated_cached_tokens": predicted,
+                    "cache_estimate_method": "previous_same_model_prompt_tokens" if predicted is not None else None,
                     "predicted_cached_tokens": predicted,
                     "cache_estimate_source": "previous_prompt_length" if predicted is not None else None,
                     "error": result.get("error"),
@@ -681,15 +742,18 @@ def run_experiment(
                 handle.flush()
                 records.append(record)
                 if ok:
-                    if item["turn"] < 4:
-                        assistant_content = FIXED_ASSISTANT[item["turn"] - 1] if history_mode == "fixed" else result.get("content", "")
-                        messages.append({"role": "assistant", "content": assistant_content})
-                        messages.append({"role": "user", "content": user_content(item["turn"] + 1)})
                     previous_model = model_key
                     previous_finished = finished
                     if metrics["prompt_tokens"] is not None:
                         seen_logical[policy_model] = metrics["prompt_tokens"]
-                        estimate = metrics["prompt_tokens"] + 32
+                        previous_prompt_tokens = metrics["prompt_tokens"]
+                    else:
+                        previous_prompt_tokens = None
+                    previous_message_count = len(messages)
+                    if item["turn"] < 4:
+                        assistant_content = FIXED_ASSISTANT[item["turn"] - 1] if history_mode == "fixed" else result.get("content", "")
+                        messages.append({"role": "assistant", "content": assistant_content})
+                        messages.append({"role": "user", "content": user_content(item["turn"] + 1)})
                 if not ok:
                     failed = True
                     break
@@ -739,14 +803,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--task-mode", choices=["reasoning", "information-extraction"], default="reasoning")
     parser.add_argument("--reasoning-effort")
     args = parser.parse_args(argv)
-    tool_output_turns = [int(value) for value in args.tool_output_turns.split(",") if value.strip()]
-    result = run_experiment(
-        load_project_env(ROOT), args.out, context_tokens=args.context_tokens, repeats=args.repeats,
-        policies=args.policies, stream=args.stream, mock=args.mock, dry_run=args.dry_run, run_id=args.run_id,
-        target=args.target, groups=args.groups, history_mode=args.history_mode,
-        tool_output_turns=tool_output_turns, tool_output_tokens=args.tool_output_tokens,
-        task_mode=args.task_mode, reasoning_effort=args.reasoning_effort,
-    )
+    try:
+        tool_output_turns = [int(value) for value in args.tool_output_turns.split(",") if value.strip()]
+        result = run_experiment(
+            load_project_env(ROOT), args.out, context_tokens=args.context_tokens, repeats=args.repeats,
+            policies=args.policies, stream=args.stream, mock=args.mock, dry_run=args.dry_run, run_id=args.run_id,
+            target=args.target, groups=args.groups, history_mode=args.history_mode,
+            tool_output_turns=tool_output_turns, tool_output_tokens=args.tool_output_tokens,
+            task_mode=args.task_mode, reasoning_effort=args.reasoning_effort,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["status"] == "skipped_missing_env":
         return 2

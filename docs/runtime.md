@@ -131,6 +131,8 @@ Features:
 - optional reasoning effort, omitted by default;
 - independent transport, identity, completion, and cache-observability checks;
 - per-model conditional and unconditional cache statistics;
+- pre-routing F-group input estimates that include appended messages and tool output without double-counting history;
+- effective non-sensitive configuration in dry-run output and `run.json`.
 - serial execution and recorded request intervals;
 - direct or Router target;
 - mock and dry-run modes;

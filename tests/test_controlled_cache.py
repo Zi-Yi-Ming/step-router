@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
+from step_router import cache
 from step_router.cache import (
     EXTRACTION_TASKS,
     FIXED_ASSISTANT,
@@ -42,6 +45,18 @@ class ControlledCacheTests(unittest.TestCase):
         plan = build_plan(8192, 1, "groups", groups="A,C,A")
         self.assertEqual([item["group"] for item in plan], ["A"] * 4 + ["C"] * 4)
 
+    def test_group_names_must_be_single_known_groups(self):
+        for groups in ("AB", "BC", "CD", "A,,C", ""):
+            with self.subTest(groups=groups), self.assertRaises(ValueError):
+                build_plan(8192, 1, "groups", groups=groups)
+
+    def test_invalid_group_cli_exits_without_traceback(self):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+            cache.main(["--dry-run", "--groups", "AB"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertNotIn("Traceback", stderr.getvalue())
+
     def test_fixed_history_uses_fixed_assistant_messages(self):
         captured = []
         def transport(_url, model, messages, *_args, **_kwargs):
@@ -63,6 +78,8 @@ class ControlledCacheTests(unittest.TestCase):
         self.assertFalse(any("SIMULATED_TOOL_OUTPUT_BEGIN" in m["content"] for m in captured[1]))
         self.assertTrue(any("SIMULATED_TOOL_OUTPUT_BEGIN" in m["content"] for m in captured[2]))
         self.assertTrue(any("SIMULATED_TOOL_OUTPUT_BEGIN" in m["content"] for m in captured[3]))
+        for earlier, later in zip(captured, captured[1:]):
+            self.assertEqual(later[:len(earlier)], earlier)
 
     def test_information_extraction_task_mode(self):
         captured = []
@@ -84,6 +101,65 @@ class ControlledCacheTests(unittest.TestCase):
         self.assertTrue(all("reasoning_effort" not in call for call in seen[:4]))
         self.assertTrue(all(call.get("reasoning_effort") == "high" for call in seen[4:]))
 
+    def test_reasoning_effort_respects_selected_model_ranges(self):
+        env = {"STEP5_MODEL_ID": "step-5", "STEP37_FLASH_MODEL_ID": "step-3.7-flash"}
+        for groups, effort in (("B", "xhigh"), ("A,B", "max"), ("F", "xhigh"), ("A", "extreme")):
+            calls = []
+            def transport(_url, model, *_args, **_kwargs):
+                calls.append(model)
+                return transport_result(None, model)
+            with self.subTest(groups=groups, effort=effort), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(ValueError):
+                    run_experiment(env, Path(tmp), groups=groups, reasoning_effort=effort, mock=True, transport=transport)
+            self.assertEqual(calls, [])
+
+        calls = []
+        def transport(_url, model, *_args, **_kwargs):
+            calls.append(model)
+            return transport_result(None, model)
+        with tempfile.TemporaryDirectory() as tmp:
+            run_experiment(env, Path(tmp), groups="A", reasoning_effort="xhigh", mock=True, run_id="step5-effort", transport=transport)
+        self.assertEqual(len(calls), 4)
+
+    def test_same_provider_id_allows_single_model_groups(self):
+        env = {"STEP5_MODEL_ID": "same-model", "STEP37_FLASH_MODEL_ID": "same-model"}
+        for group in ("A", "B"):
+            calls = []
+            def transport(_url, model, *_args, **_kwargs):
+                calls.append(model)
+                return transport_result(None, model)
+            with self.subTest(group=group), tempfile.TemporaryDirectory() as tmp:
+                result = run_experiment(env, Path(tmp), groups=group, mock=True, run_id="single-" + group, transport=transport)
+            self.assertEqual(result["successful"], 4)
+            self.assertEqual(len(calls), 4)
+
+    def test_same_provider_id_rejects_multi_model_plans_before_transport(self):
+        env = {"STEP5_MODEL_ID": "same-model", "STEP37_FLASH_MODEL_ID": "same-model"}
+        for groups in ("A,B", "B,A", "C", "D", "E", "F"):
+            calls = []
+            def transport(_url, model, *_args, **_kwargs):
+                calls.append(model)
+                return transport_result(None, model)
+            with self.subTest(groups=groups), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(ValueError):
+                    run_experiment(env, Path(tmp), groups=groups, mock=True, run_id="multi-" + groups.replace(",", "-"), transport=transport)
+            self.assertEqual(calls, [])
+
+    def test_f_group_estimates_tool_output_before_routing(self):
+        def transport(_url, model, *_args, **_kwargs):
+            result = transport_result(None, model)
+            result["usage"] = {"prompt_tokens": 9231, "completion_tokens": 10, "total_tokens": 9241, "prompt_tokens_details": {"cached_tokens": 0}}
+            return result
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_experiment({}, Path(tmp), context_tokens=100, groups="F", history_mode="fixed", tool_output_turns=[3], tool_output_tokens=1024, mock=True, run_id="f-tool-estimate", transport=transport)
+            rows = [json.loads(line) for line in (Path(result["folder"]) / "turns.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([row["model_key"] for row in rows], ["step5", "step5", "step37-flash", "step5"])
+        self.assertEqual(rows[1]["estimated_cached_tokens"], 9231)
+        self.assertGreaterEqual(rows[2]["estimated_input_tokens"], 9231 + 1024)
+        self.assertEqual(rows[2]["estimated_cached_tokens"], 0)
+        self.assertEqual(rows[2]["input_estimate_method"], "previous_prompt_plus_appended_messages")
+        self.assertEqual(rows[2]["cache_estimate_method"], "previous_same_model_prompt_tokens")
+
     def test_status_flags_and_stream_fields_are_saved(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = run_experiment({}, Path(tmp), context_tokens=100, groups="A", mock=True, run_id="flags", transport=transport_result)
@@ -97,6 +173,34 @@ class ControlledCacheTests(unittest.TestCase):
         self.assertTrue(row["done"])
         self.assertEqual(row["first_delta_ms"], 5.0)
         self.assertEqual(row["time_to_headers_ms"], 1.0)
+
+    def test_dry_run_reports_effective_config_without_secrets(self):
+        env = {"STEP_PLAN_API_KEY": "secret-key", "STEPTHESIS_MAX_TOKENS": "77", "STEPTHESIS_TEMPERATURE": "0.25"}
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_experiment(env, Path(tmp), dry_run=True, target="router", groups="A,C", history_mode="fixed", task_mode="information-extraction", tool_output_turns=[3], tool_output_tokens=32, reasoning_effort="high", stream=True, run_id="dry-config")
+        self.assertEqual(result["config"], {
+            "target": "router",
+            "groups": ["A", "C"],
+            "history_mode": "fixed",
+            "task_mode": "information-extraction",
+            "tool_output_turns": [3],
+            "tool_output_tokens": 32,
+            "reasoning_effort": "high",
+            "stream": True,
+            "max_tokens": 77,
+            "temperature": 0.25,
+        })
+        self.assertNotIn("secret-key", json.dumps(result))
+
+    def test_run_json_reports_effective_config_without_secrets(self):
+        env = {"STEP_PLAN_API_KEY": "secret-key", "STEPTHESIS_MAX_TOKENS": "77", "STEPTHESIS_TEMPERATURE": "0.25"}
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_experiment(env, Path(tmp), groups="A", mock=True, run_id="run-config")
+            metadata = json.loads((Path(result["folder"]) / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(metadata["max_tokens"], 77)
+        self.assertEqual(metadata["temperature"], 0.25)
+        self.assertEqual(metadata["groups"], ["A"])
+        self.assertNotIn("secret-key", json.dumps(metadata))
 
     def test_model_cache_statistics_are_separate(self):
         rows = [
