@@ -69,6 +69,7 @@ See [runtime setup](docs/runtime.md), [architecture](docs/architecture.md) and t
 ## Validation safeguards
 
 - Model identity is checked separately for the requested model, Router-selected model, and response model. Router responses must be `upstream`; invalid responses stop the run.
+- SSE `error` events fail the request even after partial content and `[DONE]`; dual-model runs reject identical provider model IDs before sending requests.
 - Cache reports distinguish planned, attempted, successful, and failed requests. Failed or incomplete runs retain raw records but suppress aggregate cache/token/latency metrics.
 - Router-only verification rejects missing or incompatible direct baselines before sending a request.
 - Docker integration uses a unique container name, owner label, dynamic ports, and temporary directories; it does not modify user runtime state.

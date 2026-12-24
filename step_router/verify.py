@@ -18,7 +18,6 @@ from .settings import (
     selected_model_keys,
     step_plan_base_url,
 )
-from .telemetry import flatten_usage_keys
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM_COMMIT = "c0f9cd78f2b98a755d35aed97d2bb61c5aa4eadf"
@@ -54,17 +53,36 @@ def _load_saved_models(path: Path) -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return {}
+    if not isinstance(data, dict):
+        return {}
     models = data.get("models")
-    return models if isinstance(models, dict) else {}
+    if not isinstance(models, dict):
+        return {}
+    return {key: value for key, value in models.items() if isinstance(value, dict)}
+
+
+def _observable_usage_keys(usage: Any, prefix: str = "") -> set[str]:
+    if not isinstance(usage, dict):
+        return set()
+    keys: set[str] = set()
+    for name, value in usage.items():
+        path = f"{prefix}.{name}" if prefix else str(name)
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            keys.update(_observable_usage_keys(value, path))
+        else:
+            keys.add(path)
+    return keys
 
 
 def _usage_passthrough(direct_usage: Any, router_usage: Any) -> dict[str, Any]:
-    if not isinstance(direct_usage, dict) or not direct_usage:
-        return {"status": "unobservable", "direct_keys": [], "router_keys": sorted(flatten_usage_keys(router_usage)), "fields_preserved": False}
-    if not isinstance(router_usage, dict) or not router_usage:
-        return {"status": "missing", "direct_keys": sorted(flatten_usage_keys(direct_usage)), "router_keys": [], "fields_preserved": False}
-    direct_keys = flatten_usage_keys(direct_usage)
-    router_keys = flatten_usage_keys(router_usage)
+    direct_keys = _observable_usage_keys(direct_usage)
+    router_keys = _observable_usage_keys(router_usage)
+    if not direct_keys:
+        return {"status": "unobservable", "direct_keys": [], "router_keys": sorted(router_keys), "fields_preserved": False}
+    if not router_keys:
+        return {"status": "missing", "direct_keys": sorted(direct_keys), "router_keys": [], "fields_preserved": False}
     preserved = direct_keys.issubset(router_keys)
     return {
         "status": "preserved" if preserved else "missing",
@@ -153,13 +171,16 @@ def run_verification(
     baseline_errors: dict[str, str] = {}
     if mode == "router":
         for key in keys:
-            error = _baseline_error(saved.get(key, {}).get("direct"), native_model_id(env, key), request_info)
+            entry = saved.get(key)
+            direct_baseline = entry.get("direct") if isinstance(entry, dict) else None
+            error = _baseline_error(direct_baseline, native_model_id(env, key), request_info)
             if error:
                 baseline_errors[key] = error
         if baseline_errors:
             for key in keys:
-                if key in saved:
-                    report["models"][key]["direct"] = saved[key]["direct"]
+                entry = saved.get(key)
+                if isinstance(entry, dict) and isinstance(entry.get("direct"), dict):
+                    report["models"][key]["direct"] = entry["direct"]
             report["status"] = "baseline_incompatible"
             report["baseline_errors"] = baseline_errors
             report["summary"] = {

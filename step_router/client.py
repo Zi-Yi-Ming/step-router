@@ -52,6 +52,7 @@ def parse_stream(lines, start):
     usage = {}
     content_parts = []
     done = False
+    error = None
     for raw in lines:
         if not raw.startswith(b"data:"):
             continue
@@ -62,6 +63,10 @@ def parse_stream(lines, start):
         if not data:
             continue
         chunk = json.loads(data)
+        if isinstance(chunk, dict) and chunk.get("error"):
+            detail = chunk["error"]
+            message = detail.get("message") if isinstance(detail, dict) else str(detail)
+            error = "stream error: " + str(message or "unknown error")[:500]
         model = chunk.get("model") or model
         if chunk.get("usage"):
             usage.update(chunk["usage"])
@@ -84,6 +89,7 @@ def parse_stream(lines, start):
         "returned_model": model,
         "finish": finish,
         "done": done,
+        "error": error,
         "content": "".join(content_parts),
         "first_reasoning_ms": reasoning_ms,
         "first_content_ms": content_ms,
@@ -160,7 +166,9 @@ def request_chat(
             ttft_ms = parsed["ttft_ms"]
             finish = parsed["finish"]
             done = parsed["done"]
-            if not done:
+            if parsed.get("error"):
+                error = parsed["error"]
+            elif not done:
                 error = "incomplete stream"
         else:
             raw = response.read().decode("utf-8", errors="replace")

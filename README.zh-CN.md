@@ -89,6 +89,7 @@ python -m step_router probe --target router --size-k 8 --policies
 ## 验收保护
 
 - 分别校验请求模型、Router 选中模型和响应模型；Router 响应必须来自 `upstream`，身份不符立即停止。
+- SSE 返回 `error` 事件时，即使已有部分正文和 `[DONE]` 也判定失败；双模型实验在请求前拒绝相同的 provider model ID。
 - 报告区分 planned、attempted、successful 和 failed。失败或不完整的运行保留原始记录，但不发布汇总缓存、Token 或延迟指标。
 - `router-only` 在发请求前检查直调基线；缺失或参数不兼容时直接拒绝，避免无效消耗额度。
 - Docker 集成测试使用唯一容器名、owner label、动态端口和临时目录，不修改用户运行态。

@@ -14,7 +14,7 @@ from typing import Any, Callable, Mapping
 
 from .client import request_chat
 from .env import load_project_env
-from .experiment import FLASH, STEP, TRACE, choose, summarize as legacy_summarize
+from .experiment import FLASH, LABELS, STEP, TRACE, choose
 from .identity import validate_identity
 from .report import write_report as write_html_report
 from .settings import router_base_url, MODEL_SPECS, chat_url, native_model_id, resolve_api_key, step_plan_base_url
@@ -245,6 +245,8 @@ def _legacy_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         "group": row["group"],
         "turn": row["turn"],
         "model": row["model"],
+        "model_key": row.get("model_key"),
+        "provider_model": row.get("model"),
         "ok": row["ok"],
         "reason": row.get("reason", "cache"),
         "prompt": row["prompt_tokens"],
@@ -259,6 +261,30 @@ def _legacy_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         "public_cny": None,
         "error": row.get("error"),
     } for row in records]
+
+
+def _html_summary(records: list[dict[str, Any]], metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    summary = []
+    for group in dict.fromkeys(row["group"] for row in records):
+        group_rows = [row for row in records if row["group"] == group]
+        metrics = summarize_records(group_rows, planned=4 * metadata["repeats"])
+        summary.append({
+            "group": group,
+            "strategy": LABELS.get(group, group),
+            "requests": metrics["planned"],
+            "ok": metrics["successful"],
+            "switches": metrics["model_switch_count"],
+            "hit_rate": metrics["cache_hit_rate"],
+            "uncached": metrics["uncached_tokens"],
+            "public_cny": None,
+            "planned": metrics["planned"],
+            "attempted": metrics["attempted"],
+            "successful": metrics["successful"],
+            "failed": metrics["failed"],
+            "completed": metrics["completed"],
+            "status": metrics["status"],
+        })
+    return summary
 
 
 def _write_html(folder: Path, records: list[dict[str, Any]], metadata: dict[str, Any]) -> None:
@@ -277,7 +303,7 @@ def _write_html(folder: Path, records: list[dict[str, Any]], metadata: dict[str,
         "run_status": metadata.get("status", "completed"),
         "size_k": max(1, metadata["context_tokens"] // 1024),
     }
-    write_html_report(folder, meta, rows, legacy_summarize(rows))
+    write_html_report(folder, meta, rows, _html_summary(records, metadata))
 
 
 def _write_pending(folder: Path, run_id: str, plan: list[dict[str, Any]], metadata: dict[str, Any]) -> dict[str, Any]:
@@ -325,6 +351,8 @@ def run_experiment(
         raise ValueError("Choose a short, filename-safe run ID")
     if context_tokens < 1 or repeats < 1:
         raise ValueError("Context and repeat counts must be positive")
+    if native_model_id(env, "step5") == native_model_id(env, "step37-flash"):
+        raise ValueError("STEP5_MODEL_ID and STEP37_FLASH_MODEL_ID must differ for dual-model experiments")
     plan = build_plan(context_tokens, repeats, run_id, policies=policies)
     if dry_run:
         return {"status": "dry_run", "run_id": run_id, "plan": plan}

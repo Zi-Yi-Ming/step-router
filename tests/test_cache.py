@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -169,6 +170,48 @@ class CacheTests(unittest.TestCase):
         default = run({"STEP_PLAN_API_KEY": "secret-key", "STEPTHESIS_MAX_TOKENS": "0"})
         custom = run({"STEP_PLAN_API_KEY": "secret-key", "STEPTHESIS_MAX_TOKENS": "0", "STEP5_MODEL_ID": "custom-step-5", "STEP37_FLASH_MODEL_ID": "custom-flash"})
         self.assertEqual(default, custom)
+
+    def test_same_provider_model_id_is_rejected_before_requests(self):
+        with patch("step_router.cache.request_chat") as transport:
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(ValueError):
+                    run_experiment({
+                        "STEP_PLAN_API_KEY": "secret-key",
+                        "STEP5_MODEL_ID": "same-model",
+                        "STEP37_FLASH_MODEL_ID": "same-model",
+                    }, Path(tmp), run_id="same-model")
+        self.assertEqual(transport.call_count, 0)
+
+    def test_custom_model_ids_render_correct_html_track(self):
+        env = {"STEP_PLAN_API_KEY": "secret-key", "STEP5_MODEL_ID": "custom-step-5", "STEP37_FLASH_MODEL_ID": "custom-flash"}
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_experiment(env, Path(tmp), context_tokens=100, run_id="custom-html", transport=fake_transport)
+            html = (Path(result["folder"]) / "report.html").read_text(encoding="utf-8")
+        self.assertRegex(html, r'<span class="S" title="[^"]*custom-step-5">')
+        self.assertRegex(html, r'<span class="F" title="[^"]*custom-flash">')
+        self.assertIn("custom-step-5", html)
+        self.assertIn("custom-flash", html)
+
+    def test_repeated_failure_uses_same_group_denominator_in_csv_and_html(self):
+        calls = 0
+        def fail_fifth(_url, model, _messages, _api_key, _timeout, **_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 5:
+                return {"http_status": 503, "error": "HTTP 503", "response_model": None, "content": "", "usage": None}
+            return fake_transport(_url, model, _messages, _api_key, _timeout, **_kwargs)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_experiment({"STEP_PLAN_API_KEY": "secret-key"}, Path(tmp), context_tokens=100, repeats=2, run_id="repeat-fail", transport=fail_fifth)
+            folder = Path(result["folder"])
+            with (folder / "summary.csv").open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            group_a = next(row for row in rows if row["scope"] == "A")
+            html = (folder / "report.html").read_text(encoding="utf-8")
+        self.assertEqual(group_a["planned"], "8")
+        self.assertEqual(group_a["attempted"], "4")
+        self.assertEqual(group_a["cache_hit_rate"], "")
+        self.assertIn("4/8", html)
+        self.assertNotIn("75.0%", html)
 
     def test_missing_key_writes_pending_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:

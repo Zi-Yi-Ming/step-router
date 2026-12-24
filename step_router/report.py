@@ -13,8 +13,13 @@ def fmt(value, spec=""):
 
 
 def route(row):
-    title = f"第 {row['turn']} 轮 · {row['model']}"
-    label = "S" if row["model"] == STEP else "F"
+    provider_model = row.get("provider_model", row["model"])
+    title = f"第 {row['turn']} 轮 · {provider_model}"
+    model_key = row.get("model_key")
+    if model_key in {"step5", "step37-flash"}:
+        label = "S" if model_key == "step5" else "F"
+    else:
+        label = "S" if row["model"] == STEP else "F"
     return f'<span class="{label}" title="{escape(title)}">{label}</span>'
 
 

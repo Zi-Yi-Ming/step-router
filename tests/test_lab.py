@@ -78,6 +78,16 @@ class ClientTests(unittest.TestCase):
         self.assertEqual((data["cached"], data["reasoning"]), (80, 6))
         self.assertNotIn("hidden", json.dumps(data))
 
+    def test_stream_error_event_after_content_is_not_success(self):
+        lines = [
+            b'data: {"model":"step-5","choices":[{"delta":{"content":"partial"}}]}',
+            b'data: {"error":{"message":"server error"}}',
+            b'data: [DONE]',
+        ]
+        data = client.parse_stream(lines, 0)
+        self.assertIn("server error", data["error"])
+        self.assertEqual(data["content"], "partial")
+
     def test_missing_or_invalid_cache_is_not_zero(self):
         for val in (None, -1, 101, False):
             data = client.usage_fields({"prompt_tokens": 100,

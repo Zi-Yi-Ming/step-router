@@ -54,6 +54,8 @@ Missing values are `null`. A missing cache field makes cache hit rate unobservab
 
 Failed or incomplete groups retain their raw request records but do not publish aggregate token/cache/latency metrics. JSON, CSV, Markdown, and HTML all report planned/attempted/successful/failed counts and the run status. Mock, real, pending, and completed states are explicit.
 
+SSE `error` events are failures even when partial content and `[DONE]` were received. Dual-model runs reject identical provider model IDs before any request. HTML tracks use logical model identity while retaining the actual provider ID in labels and details.
+
 ## Outputs
 
 Each run creates:
