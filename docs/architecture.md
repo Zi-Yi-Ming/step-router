@@ -45,14 +45,19 @@ CLI
 ```text
 config/router.yaml
   -> router.render_config
+  -> validate_rendered_backends
   -> config/router.runtime.yaml
   -> docker run official v0.5.0 image
   -> standalone listener 127.0.0.1:8899
-  -> static recipe
+  -> native-routing recipe OR preserved static recipe
   -> Step Plan /step_plan/v1/chat/completions
 ```
 
 The Key is passed by environment-variable name. The runtime config contains only `api_key_env: STEP_PLAN_API_KEY`.
+
+`step-router` is the only online automatic model-selection entrypoint. Its native recipe evaluates Keyword, Conversation, and Context signals and selects one of the two existing logical models. Python does not inspect or rewrite live requests for this entrypoint. The original `default` and `flash-baseline` recipes remain unchanged for experiment compatibility.
+
+The explicit aliases `step-5-explicit` and `step-3.7-flash-explicit` reuse those static recipes. Semantic Router v0.5.0 rejects an entrypoint whose name equals a configured backend model or provider model ID, so the raw provider IDs `step-5` and `step-3.7-flash` are not published as entrypoints.
 
 ## Canonical cache record
 

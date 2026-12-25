@@ -43,7 +43,29 @@ def render_config(template_path: Path, output_path: Path, env: Mapping[str, str]
     temporary = output_path.with_suffix(output_path.suffix + ".tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(output_path)
+    validate_rendered_backends(output_path, base_url)
     return output_path
+
+
+def validate_rendered_backends(config_path: Path, expected_base_url: str) -> None:
+    text = config_path.read_text(encoding="utf-8")
+    endpoints = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("- endpoint:"):
+            stripped = stripped[2:].strip()
+        if stripped.startswith("endpoint:"):
+            endpoints.append(stripped.split(":", 1)[1].strip().strip('"\'') )
+    expected = expected_base_url.rstrip("/")
+    if not endpoints:
+        raise ValueError("rendered config has no inference backend endpoints")
+    mismatched = [endpoint for endpoint in endpoints if endpoint.rstrip("/") != expected]
+    if mismatched:
+        raise ValueError("rendered config contains unexpected backend endpoints")
+    parsed = urlsplit(expected)
+    if parsed.hostname in {"127.0.0.1", "localhost", "host.docker.internal"}:
+        if parsed.scheme != "http" or parsed.path != "/step_plan/v1":
+            raise ValueError("mock backend must use http and /step_plan/v1")
 
 
 def build_docker_command(
@@ -101,9 +123,11 @@ def cleanup_owned_container(container_name: str, label: str, value: str) -> bool
     inspect = _docker(["docker", "inspect", container_name, "--format", '{{index .Config.Labels "' + label + '"}}'])
     if inspect.returncode != 0 or inspect.stdout.strip() != value:
         return False
-    _docker(["docker", "stop", container_name])
-    _docker(["docker", "rm", container_name])
-    return True
+    stopped = _docker(["docker", "stop", container_name])
+    if stopped.returncode != 0:
+        return False
+    removed = _docker(["docker", "rm", container_name])
+    return removed.returncode == 0
 
 
 def stop_router(container_name: str = CONTAINER) -> int:

@@ -8,6 +8,29 @@ Step Router 是一个独立研究原型。它可以在本地模拟路由策略�
 
 **研究进度**　当前策略使用预设难度和历史前缀估计值。仓库尚未发布真实模型的对比结论。
 
+## 原生动态路由
+
+Step Router 现已提供基于 vLLM Semantic Router v0.5.0 的原生 `step-router` 入口。Semantic Router 使用 Keyword、Conversation 和 Context 规则，在转发前选择 `step-5` 或 `step-3.7-flash`。Python 不参与在线选模。
+
+```bash
+export STEP_PLAN_API_KEY=...
+python -m step_router router validate
+python -m step_router router start
+```
+
+OpenAI 兼容客户端配置：
+
+```text
+Base URL: http://localhost:8899/v1
+Model: step-router
+```
+
+需要固定模型时使用 `step-5-explicit` 或 `step-3.7-flash-explicit`。由于 Semantic Router v0.5.0 禁止 entrypoint 与 backend model ID 同名，`step-5` 和 `step-3.7-flash` 保留为 Provider model ID。
+
+当前 baseline 将明确的翻译、提取、格式转换、改写和摘要路由到 Flash；复杂编程、审查、规划、续写和活跃工具循环路由到 Step 5；未命中规则时默认 Step 5。这是可解释的规则路由，不是训练得到的语义分类器。
+
+入口、规则、请求示例、响应头、验证方法和限制见[原生动态路由](docs/native-routing.md)。
+
 ## 一分钟上手
 
 Python 3.10+，仅使用标准库。在仓库根目录运行以下命令。无需 Key、Docker 或安装依赖。
@@ -50,7 +73,7 @@ python -m step_router report path/to/cache-experiment.jsonl
 
 ## 本地网关
 
-运行 `python -m step_router cache --mock --context-tokens 8192` 可以离线检查实验流程。两个模型入口均使用静态配置，`step-router-v2` 默认指向 Step 5。E、F 及显式启用的 G 组动态选择由 Python 实验程序完成。
+运行 `python -m step_router cache --mock --context-tokens 8192` 可以离线检查实验流程。Docker 设置使用 vLLM Semantic Router v0.5.0。`step-router` 是新的原生动态入口；原有别名仍为静态入口，`step-router-v2` 仍固定 Step 5。独立的 A–G 实验 runner 在 live 或 mock 的 E/F/G 运行中仍由 Python 选模，但它不属于原生网关数据路径。
 
 请先阅读[运行说明](docs/runtime.md)。配置凭据后，`cache` 需要指定 `--dry-run` 或 `--mock` 才能离线使用，`verify` 需要指定 `--check-only`。
 

@@ -52,6 +52,15 @@ class RouterTests(unittest.TestCase):
             cleanup_owned_container("owned-container", "step_router.integration", "run-123")
         self.assertEqual(docker.call_count, 3)
 
+    def test_cleanup_reports_container_stop_failure(self):
+        results = [
+            subprocess.CompletedProcess([], 0, stdout="run-123\n"),
+            subprocess.CompletedProcess([], 1, stdout="", stderr="stop failed"),
+        ]
+        with patch("step_router.router._docker", side_effect=results) as docker:
+            self.assertFalse(cleanup_owned_container("owned-container", "step_router.integration", "run-123"))
+        self.assertEqual(docker.call_count, 2)
+
     def test_start_router_uses_isolated_config_dir(self):
         env = {"STEP_PLAN_API_KEY": "secret-key"}
         with tempfile.TemporaryDirectory() as tmp:

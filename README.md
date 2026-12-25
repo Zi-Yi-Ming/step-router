@@ -8,6 +8,29 @@ Step Router is a research prototype for comparing Step 5 and Step 3.7 Flash on m
 
 This project is independent of StepFun’s hosted service. The policies use supplied difficulty scores. Live performance and task quality remain unverified.
 
+## Native dynamic routing
+
+Step Router now exposes a native `step-router` entrypoint backed by vLLM Semantic Router v0.5.0. Semantic Router evaluates deterministic Keyword, Conversation, and Context rules and selects `step-5` or `step-3.7-flash` before forwarding the request. Python does not select a model in the online path.
+
+```bash
+export STEP_PLAN_API_KEY=...
+python -m step_router router validate
+python -m step_router router start
+```
+
+Configure any OpenAI-compatible client with:
+
+```text
+Base URL: http://localhost:8899/v1
+Model: step-router
+```
+
+Use `step-5-explicit` or `step-3.7-flash-explicit` when the client must pin a model. The raw names `step-5` and `step-3.7-flash` remain provider model IDs because Semantic Router v0.5.0 rejects entrypoint names that collide with configured backend model IDs.
+
+The baseline sends narrow translation, extraction, formatting, rewriting, and summarization requests to Flash. Complex coding, review, planning, continuation, and active tool-loop requests use Step 5. Unmatched requests default to Step 5. These are explainable routing rules, not a trained semantic classifier.
+
+See [native routing](docs/native-routing.md) for rules, request examples, response headers, validation, and current limitations.
+
 ## Run the demo
 
 Use Python 3.12 from the repository root. The offline demo needs only the standard library.
@@ -76,7 +99,7 @@ python -m step_router report path/to/cache-experiment.jsonl
 
 ## Local gateway
 
-Run the mock pipeline with `python -m step_router cache --mock --context-tokens 8192`. The optional Docker setup uses vLLM Semantic Router v0.5.0. The two aliases are static and `step-router-v2` currently selects Step 5. The Python experiment runner chooses the model in groups E, F, and explicit-only G.
+Run the mock pipeline with `python -m step_router cache --mock --context-tokens 8192`. The optional Docker setup uses vLLM Semantic Router v0.5.0. `step-router` is the new native dynamic entrypoint. The original aliases remain static and `step-router-v2` still selects Step 5. The separate A–G experiment runner still selects models in live or mock E/F/G runs; it is not part of the native gateway data path.
 
 See [runtime setup](docs/runtime.md), [architecture](docs/architecture.md), the [experiment protocol](docs/experiment.md), and the [lookahead design](docs/lookahead.md) before running a live experiment.
 

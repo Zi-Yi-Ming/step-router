@@ -91,11 +91,17 @@ The project uses the official stable runtime:
 
 The upstream source tree is not copied into this repository. `config/router.yaml` is a canonical v0.5 template rendered to `config/router.runtime.yaml` at runtime.
 
-Static entrypoints:
+Entrypoints:
 
+- `step-router` → `native-routing` → native Keyword/Conversation/Context rules → `step5` or `step37-flash`
+- `step-5-explicit` → `step5-static` → `step-5`
+- `step-3.7-flash-explicit` → `flash-static` → `step-3.7-flash`
 - `stepthesis/step5` → `step5-static` → `step-5`
 - `stepthesis/step37-flash` → `flash-static` → `step-3.7-flash`
-- `step-router-v2` → default recipe, currently fixed to Step 5 until semantic routing is introduced
+- `step-router-v2` → default recipe, still fixed to Step 5 for historical experiment compatibility
+- `vllm-sr/auto` → default recipe, still fixed to Step 5 for historical experiment compatibility
+
+The raw names `step-5` and `step-3.7-flash` are provider model IDs. Semantic Router v0.5.0 does not allow an entrypoint to reuse a configured backend model or provider model ID, so the explicit entrypoints use the `-explicit` suffix.
 
 Router offline validation requires `vllm-sr` on `PATH`, a repository-local virtual environment, or `VLLM_SR_BIN`:
 
@@ -163,7 +169,7 @@ python -m step_router router validate
 python scripts/integration_mock.py
 ```
 
-`integration_mock.py` starts a local mock Step Plan backend and the real Router container, verifies both static entrypoints, SSE, authorization propagation, model selection, and `/step_plan/v1` path preservation, then cleans up the container and runtime config.
+`integration_mock.py` starts a local mock Step Plan backend and the real Router container, verifies the native dynamic entrypoint, both explicit aliases, preserved static entrypoints, tool calling, SSE, usage, authorization propagation, model selection, and `/step_plan/v1` path preservation, then cleans up the container and runtime config.
 
 ## Security and ignored artifacts
 
@@ -186,4 +192,7 @@ The repository contains no credentials and no real experiment results.
 - Non-streaming requests cannot provide true TTFT.
 - Cache statistics are provider-specific and may be absent.
 - E/F/G policies use preset complexity and prefix-length estimates, not learned classifications.
-- The current `step-router-v2` entrypoint is a fixed Step 5 baseline, not a dynamic router yet.
+- `step-router-v2` remains a fixed Step 5 baseline; use `step-router` for native dynamic routing.
+- The native baseline is deterministic rule routing, not a trained semantic classifier.
+- Automatic `step-router` routing is validated for client `reasoning_effort` values `low`, `medium`, and `high`. v0.5.0 has no native request-effort signal that can safely keep `xhigh` and `max` away from Flash; use `step-5-explicit` for those values.
+- Native dynamic routing has not yet been validated against real Step Plan responses or real Coding Agent sessions.
