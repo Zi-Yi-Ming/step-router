@@ -20,6 +20,22 @@ class RouterTests(unittest.TestCase):
         self.assertIn('provider_model_id: "step-3.7-flash"', text)
         self.assertNotIn("secret-key", text)
 
+    def test_render_validation_failure_does_not_publish_runtime_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            template = Path(tmp) / "router.yaml"
+            output = Path(tmp) / "router.runtime.yaml"
+            template.write_text(
+                Path("config/router.yaml").read_text(encoding="utf-8").replace(
+                    'endpoint: "__STEP_PLAN_BASE_URL__"',
+                    'endpoint: "https://unexpected.example/v1"',
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "unexpected backend endpoints"):
+                render_config(template, output, {"STEP_PLAN_API_KEY": "secret-key"})
+            self.assertFalse(output.exists())
+            self.assertFalse(output.with_suffix(".yaml.tmp").exists())
+
     def test_docker_command_injects_key_by_name(self):
         command = build_docker_command(Path("config/router.runtime.yaml"))
         self.assertIn("STEP_PLAN_API_KEY", command)

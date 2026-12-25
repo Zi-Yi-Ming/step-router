@@ -2,7 +2,7 @@
 
 [Project overview](../README.md) · [Architecture](architecture.md) · [Experiment protocol](experiment.md)
 
-**Cache-aware dynamic model routing for long-context LLM agents, built on vLLM Semantic Router.**
+**Research toolkit for cache experiments and deterministic native model routing, built on vLLM Semantic Router.**
 
 Step Router is an independent research prototype for comparing `step-5` and `step-3.7-flash` under multi-turn, long-context agent workloads. It provides a lightweight offline policy lab, a single streaming API client, a reproducible cache experiment engine, and operational integration with the official vLLM Semantic Router `v0.5.0` image.
 
@@ -19,6 +19,8 @@ python -m unittest discover -s tests -v
 ```
 
 The demo writes an interactive HTML report under `results/demo-*/report.html`.
+
+The offline demo needs only Python. Native `router validate` and `router start` additionally require the vLLM Semantic Router v0.5.0 CLI (`vllm-sr` on `PATH`, in a repository-local virtual environment, or selected by `VLLM_SR_BIN`) and a usable Docker daemon.
 
 ## CLI
 
@@ -194,5 +196,5 @@ The repository contains no credentials and no real experiment results.
 - E/F/G policies use preset complexity and prefix-length estimates, not learned classifications.
 - `step-router-v2` remains a fixed Step 5 baseline; use `step-router` for native dynamic routing.
 - The native baseline is deterministic rule routing, not a trained semantic classifier.
-- Automatic `step-router` routing is validated for client `reasoning_effort` values `low`, `medium`, and `high`. v0.5.0 has no native request-effort signal that can safely keep `xhigh` and `max` away from Flash; use `step-5-explicit` for those values.
+- Automatic `step-router` routing is mock-validated for client `reasoning_effort` values `low`, `medium`, and `high`. v0.5.0 has no native request-effort signal that can safely keep `xhigh` and `max` away from Flash; use `step-5-explicit` for those values.
 - Native dynamic routing has not yet been validated against real Step Plan responses or real Coding Agent sessions.

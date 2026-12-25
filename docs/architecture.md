@@ -45,8 +45,9 @@ CLI
 ```text
 config/router.yaml
   -> router.render_config
-  -> validate_rendered_backends
-  -> config/router.runtime.yaml
+  -> write config/router.runtime.yaml.tmp
+  -> validate_rendered_backends on the temporary file
+  -> atomically replace config/router.runtime.yaml
   -> docker run official v0.5.0 image
   -> standalone listener 127.0.0.1:8899
   -> native-routing recipe OR preserved static recipe
@@ -55,9 +56,13 @@ config/router.yaml
 
 The Key is passed by environment-variable name. The runtime config contains only `api_key_env: STEP_PLAN_API_KEY`.
 
+`render_config` writes and validates the temporary file before atomically replacing the runtime file. If validation fails, the existing runtime file is left untouched and the temporary file is removed.
+
 `step-router` is the only online automatic model-selection entrypoint. Its native recipe evaluates Keyword, Conversation, and Context signals and selects one of the two existing logical models. Python does not inspect or rewrite live requests for this entrypoint. The original `default` and `flash-baseline` recipes remain unchanged for experiment compatibility.
 
 The explicit aliases `step-5-explicit` and `step-3.7-flash-explicit` reuse those static recipes. Semantic Router v0.5.0 rejects an entrypoint whose name equals a configured backend model or provider model ID, so the raw provider IDs `step-5` and `step-3.7-flash` are not published as entrypoints.
+
+Automatic `step-router` routing supports client `reasoning_effort` values `low`, `medium`, and `high`; use `step-5-explicit` for `xhigh` or `max`. The router does not clamp or rewrite the value. Native routing is mock-validated only; real Step Plan responses, Coding Agent sessions, cache-aware online routing, and automatic effort scheduling remain unverified.
 
 ## Canonical cache record
 

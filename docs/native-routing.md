@@ -4,7 +4,7 @@
 
 `step-router` is a native vLLM Semantic Router v0.5.0 entrypoint for choosing between Step 5 and Step 3.7 Flash. It uses deterministic Keyword, Conversation, and Context rules. Semantic Router is the only online model-selection point; Python does not proxy or classify live requests.
 
-This is a lightweight baseline for Coding Agent traffic, not a trained semantic router and not a reproduction of StepFun's retired hosted service.
+This is a lightweight baseline intended for Coding Agent traffic, not a trained semantic router and not a reproduction of StepFun's retired hosted service.
 
 ## Models and entrypoints
 
@@ -40,6 +40,8 @@ Only the presence of `tools` does not force Step 5. An active tool loop does. Th
 The rules support common Chinese and English phrases. They do not understand arbitrary code semantics, and passing the fixture suite is not a measurement of real task-routing accuracy.
 
 ## Start
+
+Prerequisites: Python 3.12, the vLLM Semantic Router v0.5.0 CLI (`vllm-sr` on `PATH`, in a repository-local virtual environment, or selected by `VLLM_SR_BIN`), and a usable Docker daemon. See [runtime setup](runtime.md) for details.
 
 ```bash
 export STEP_PLAN_API_KEY=...

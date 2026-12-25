@@ -129,6 +129,39 @@ class NativeRoutingConfigTests(unittest.TestCase):
         self.assertIn('provider_model_id: "mock-step-5"', text)
         self.assertIn('provider_model_id: "mock-flash"', text)
 
+    def test_duplicate_provider_model_ids_are_rejected_without_runtime_file(self):
+        env = {
+            **MOCK_ENV,
+            "STEP5_MODEL_ID": "same-model",
+            "STEP37_FLASH_MODEL_ID": "same-model",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "router.runtime.yaml"
+            with self.assertRaises(ValueError):
+                render_config(ROOT / "config" / "router.yaml", output, env)
+            self.assertFalse(output.exists())
+
+    def test_provider_model_ids_cannot_match_entrypoint_model_names(self):
+        entrypoint_names = (
+            "step-router-v2",
+            "vllm-sr/auto",
+            "stepthesis/step5",
+            "stepthesis/step37-flash",
+            "step-router",
+            "step-5-explicit",
+            "step-3.7-flash-explicit",
+        )
+        for id_env in ("STEP5_MODEL_ID", "STEP37_FLASH_MODEL_ID"):
+            for model_name in entrypoint_names:
+                with self.subTest(id_env=id_env, model_name=model_name):
+                    env = dict(MOCK_ENV)
+                    env[id_env] = model_name
+                    with tempfile.TemporaryDirectory() as tmp:
+                        output = Path(tmp) / "router.runtime.yaml"
+                        with self.assertRaises(ValueError):
+                            render_config(ROOT / "config" / "router.yaml", output, env)
+                        self.assertFalse(output.exists())
+
     def test_all_backend_endpoints_use_the_rendered_base_url(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "router.runtime.yaml"

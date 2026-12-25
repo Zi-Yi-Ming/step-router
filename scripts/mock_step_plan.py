@@ -50,6 +50,11 @@ def _wants_stream_error(body: dict[str, Any]) -> bool:
     return any("[MOCK_ERROR]" in str(message.get("content", "")) for message in _messages(body))
 
 
+def _includes_usage(body: dict[str, Any]) -> bool:
+    stream_options = body.get("stream_options")
+    return isinstance(stream_options, dict) and stream_options.get("include_usage") is True
+
+
 def build_mock_response(body: dict[str, Any]) -> dict[str, Any]:
     model = body.get("model") or "mock-model"
     if _wants_tool_call(body):
@@ -70,6 +75,7 @@ def build_mock_response(body: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": "chatcmpl-step-router-mock",
         "object": "chat.completion",
+        "created": int(datetime.now(timezone.utc).timestamp()),
         "model": model,
         "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
         "usage": mock_usage(),
@@ -78,31 +84,47 @@ def build_mock_response(body: dict[str, Any]) -> dict[str, Any]:
 
 def build_mock_stream_chunks(body: dict[str, Any]) -> list[dict[str, Any]]:
     model = body.get("model") or "mock-model"
+    created = int(datetime.now(timezone.utc).timestamp())
+
+    def chunk(choices: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+        return {
+            "id": "chatcmpl-step-router-mock",
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": choices,
+            **extra,
+        }
+
     if _wants_stream_error(body):
         return [
-            {"model": model, "choices": [{"delta": {"content": "partial"}, "finish_reason": None}]},
-            {"model": model, "error": {"type": "server_error", "message": "mock stream error"}},
+            chunk([{"index": 0, "delta": {"content": "partial"}, "finish_reason": None}]),
+            chunk([], error={"type": "server_error", "message": "mock stream error"}),
         ]
     if _wants_tool_call(body):
-        return [
-            {"model": model, "choices": [{"delta": {"role": "assistant"}, "finish_reason": None}]},
-            {"model": model, "choices": [{"delta": {"tool_calls": [{
+        chunks = [
+            chunk([{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]),
+            chunk([{"index": 0, "delta": {"tool_calls": [{
                 "index": 0,
                 "id": "call_mock_1",
                 "type": "function",
                 "function": {"name": _tool_name(body), "arguments": '{"term":"mock"}'},
-            }]}, "finish_reason": None}]},
-            {"model": model, "choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
-            {"model": model, "choices": [], "usage": mock_usage()},
+            }]}, "finish_reason": None}]),
+            chunk([{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]),
         ]
+        if _includes_usage(body):
+            chunks.append(chunk([], usage=mock_usage()))
+        return chunks
     content = "mock tool result received" if _has_tool_result(body) else "def merge_sorted_lists(a, b):\n    return sorted(a + b)"
-    return [
-        {"model": model, "choices": [{"delta": {"role": "assistant"}, "finish_reason": None}]},
-        {"model": model, "choices": [{"delta": {"reasoning": "mock reasoning", "reasoning_content": "mock reasoning"}, "finish_reason": None}]},
-        {"model": model, "choices": [{"delta": {"content": content}, "finish_reason": None}]},
-        {"model": model, "choices": [{"delta": {}, "finish_reason": "stop"}]},
-        {"model": model, "choices": [], "usage": mock_usage()},
+    chunks = [
+        chunk([{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]),
+        chunk([{"index": 0, "delta": {"reasoning": "mock reasoning", "reasoning_content": "mock reasoning"}, "finish_reason": None}]),
+        chunk([{"index": 0, "delta": {"content": content}, "finish_reason": None}]),
+        chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
     ]
+    if _includes_usage(body):
+        chunks.append(chunk([], usage=mock_usage()))
+    return chunks
 
 
 class MockStepPlanHandler(BaseHTTPRequestHandler):

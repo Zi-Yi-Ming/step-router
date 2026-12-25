@@ -6,11 +6,13 @@ English · [简体中文](README.zh-CN.md) · [Runtime](docs/runtime.md) · [Exp
 
 Step Router is a research prototype for comparing Step 5 and Step 3.7 Flash on multi-turn workloads. Replay the same task sequence, inspect which model each policy selects, and compare prefix reuse, latency and estimated cost. Run locally, call Step Plan directly, or route through [vLLM Semantic Router](https://github.com/vllm-project/semantic-router).
 
-This project is independent of StepFun’s hosted service. The policies use supplied difficulty scores. Live performance and task quality remain unverified.
+This project is independent of StepFun’s hosted service. The A–G experiment policies use preset difficulty scores and prefix estimates; native `step-router` instead uses deterministic routing rules. Live performance and task quality remain unverified.
 
 ## Native dynamic routing
 
 Step Router now exposes a native `step-router` entrypoint backed by vLLM Semantic Router v0.5.0. Semantic Router evaluates deterministic Keyword, Conversation, and Context rules and selects `step-5` or `step-3.7-flash` before forwarding the request. Python does not select a model in the online path.
+
+Prerequisites: Python 3.12, the vLLM Semantic Router v0.5.0 CLI (`vllm-sr` on `PATH`, in a repository-local virtual environment, or selected by `VLLM_SR_BIN`), and a usable Docker daemon. See [runtime setup](docs/runtime.md) before continuing.
 
 ```bash
 export STEP_PLAN_API_KEY=...
@@ -27,7 +29,11 @@ Model: step-router
 
 Use `step-5-explicit` or `step-3.7-flash-explicit` when the client must pin a model. The raw names `step-5` and `step-3.7-flash` remain provider model IDs because Semantic Router v0.5.0 rejects entrypoint names that collide with configured backend model IDs.
 
-The baseline sends narrow translation, extraction, formatting, rewriting, and summarization requests to Flash. Complex coding, review, planning, continuation, and active tool-loop requests use Step 5. Unmatched requests default to Step 5. These are explainable routing rules, not a trained semantic classifier.
+The automatic `step-router` entrypoint supports client `reasoning_effort` values `low`, `medium`, and `high` only. Use `step-5-explicit` for `xhigh` or `max`; the router passes the value through and does not automatically clamp or rewrite it.
+
+The baseline sends requests matching narrow translation, extraction, formatting, rewriting, and summarization rules to Flash. Requests matching complex-coding, review, planning, continuation, and active-tool-loop rules use Step 5. Unmatched requests default to Step 5. These are explainable routing rules, not a trained semantic classifier.
+
+Native routing has been checked with mock protocol and integration tests only. Real Step Plan responses, real Coding Agent sessions, cache-aware online routing, and automatic reasoning-effort scheduling remain unverified.
 
 See [native routing](docs/native-routing.md) for rules, request examples, response headers, validation, and current limitations.
 
@@ -57,6 +63,8 @@ python -m step_router decide --complexity 0.2 --prompt 31000 --step-cached 30000
 These estimates use the [price snapshot](step_router/experiment.py) and assume equal output lengths. The [public tariff](https://platform.stepfun.com/docs/zh/guides/pricing/details) and Step Plan subscription accounting are separate. Replace `32` with `2048` to reproduce the second row.
 
 ## Compare policies
+
+The A–G groups below belong to the experiment runner: E uses preset per-turn difficulty, F adds prefix-cost estimates, and G adds one-step cache lookahead. They are separate from native `step-router`, which uses deterministic Keyword, Conversation, and Context rules with no Python-side online model selection.
 
 | Group | Policy | Four turns |
 | --- | --- | --- |

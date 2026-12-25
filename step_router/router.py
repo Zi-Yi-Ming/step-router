@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -39,12 +40,36 @@ def render_config(template_path: Path, output_path: Path, env: Mapping[str, str]
         raise ValueError("unresolved template placeholders: " + ", ".join(unresolved))
     if "STEP_PLAN_API_KEY" not in text:
         raise ValueError("template must keep the STEP_PLAN_API_KEY environment reference")
+    _validate_model_identities(text)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_suffix(output_path.suffix + ".tmp")
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(output_path)
-    validate_rendered_backends(output_path, base_url)
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        validate_rendered_backends(temporary, base_url)
+        temporary.replace(output_path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return output_path
+
+
+def _validate_model_identities(text: str) -> None:
+    provider_model_ids = [
+        match.group(1).strip().strip('"\'')
+        for match in re.finditer(r"^\s*provider_model_id:\s*(.+?)\s*$", text, flags=re.MULTILINE)
+    ]
+    if len(provider_model_ids) != len(set(provider_model_ids)):
+        raise ValueError("logical models must use distinct provider_model_id values")
+
+    entrypoint_model_names = []
+    for match in re.finditer(r"^\s*(?:-\s*)?model_names:\s*\[([^\]]*)\]\s*$", text, flags=re.MULTILINE):
+        entrypoint_model_names.extend(
+            name.strip().strip('"\'')
+            for name in match.group(1).split(",")
+            if name.strip().strip('"\'')
+        )
+    conflicts = sorted(set(provider_model_ids).intersection(entrypoint_model_names))
+    if conflicts:
+        raise ValueError("provider_model_id must not match entrypoint model names: " + ", ".join(conflicts))
 
 
 def validate_rendered_backends(config_path: Path, expected_base_url: str) -> None:

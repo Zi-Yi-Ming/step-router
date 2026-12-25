@@ -51,6 +51,19 @@ def post_chat(port: int, body: dict[str, Any]) -> tuple[int, dict[str, str], str
         return response.status, {key.lower(): value for key, value in response.headers.items()}, response.read().decode("utf-8")
 
 
+def assert_content_type(headers: dict[str, str], stream: bool, label: str) -> None:
+    expected = "text/event-stream" if stream else "application/json"
+    actual = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if actual != expected:
+        raise AssertionError(f"{label}: Content-Type {actual!r} != {expected!r}")
+
+
+def assert_mock_include_usage(record: dict[str, Any], label: str) -> None:
+    stream_options = record.get("body", {}).get("stream_options")
+    if not isinstance(stream_options, dict) or stream_options.get("include_usage") is not True:
+        raise AssertionError(f"{label}: mock did not receive stream_options.include_usage=true")
+
+
 def parse_sse(raw: str) -> tuple[list[dict[str, Any]], bool]:
     chunks = []
     done = False
@@ -82,11 +95,10 @@ def summarize_response(raw: str, stream: bool) -> dict[str, Any]:
         }
     chunks, done = parse_sse(raw)
     model = ""
-    content = ""
-    finish = ""
     usage: dict[str, Any] = {}
     reasoning = False
     error = False
+    choice_states: dict[int, dict[str, Any]] = {}
     for chunk in chunks:
         model = chunk.get("model") or model
         if chunk.get("error"):
@@ -94,21 +106,72 @@ def summarize_response(raw: str, stream: bool) -> dict[str, Any]:
         if chunk.get("usage"):
             usage = chunk["usage"]
         for choice in chunk.get("choices") or []:
+            choice_index = choice.get("index", 0)
+            if not isinstance(choice_index, int):
+                choice_index = 0
+            state = choice_states.setdefault(choice_index, {
+                "role": "assistant",
+                "content": "",
+                "finish_reason": "",
+                "tool_calls": {},
+            })
             delta = choice.get("delta") or {}
+            if isinstance(delta.get("role"), str):
+                state["role"] = delta["role"]
             if delta.get("reasoning") or delta.get("reasoning_content"):
                 reasoning = True
             if isinstance(delta.get("content"), str):
-                content += delta["content"]
-            finish = choice.get("finish_reason") or finish
+                state["content"] += delta["content"]
+            state["finish_reason"] = choice.get("finish_reason") or state["finish_reason"]
+            for position, fragment in enumerate(delta.get("tool_calls") or []):
+                if not isinstance(fragment, dict):
+                    continue
+                tool_index = fragment.get("index", position)
+                if not isinstance(tool_index, int):
+                    tool_index = position
+                tool_call = state["tool_calls"].setdefault(tool_index, {
+                    "id": "",
+                    "type": "",
+                    "function": {"name": "", "arguments": ""},
+                })
+                for key in ("id", "type"):
+                    if isinstance(fragment.get(key), str):
+                        tool_call[key] += fragment[key]
+                function = fragment.get("function")
+                if isinstance(function, dict):
+                    for key in ("name", "arguments"):
+                        if isinstance(function.get(key), str):
+                            tool_call["function"][key] += function[key]
+    choices = []
+    for choice_index in sorted(choice_states):
+        state = choice_states[choice_index]
+        message = {"role": state["role"], "content": state["content"]}
+        tool_calls = [state["tool_calls"][index] for index in sorted(state["tool_calls"])]
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        choices.append({
+            "index": choice_index,
+            "message": message,
+            "finish_reason": state["finish_reason"],
+        })
+    if choices:
+        message = choices[0]["message"]
+        content = message["content"]
+        finish = choices[0]["finish_reason"]
+    else:
+        message = {"role": "assistant", "content": ""}
+        content = ""
+        finish = ""
     return {
         "model": model,
-        "message": {"role": "assistant", "content": content},
+        "message": message,
         "finish_reason": finish,
         "usage": usage,
         "content": content,
         "done": done,
         "error": error,
         "reasoning": reasoning,
+        "choices": choices,
     }
 
 
@@ -169,6 +232,7 @@ def request_body(case: dict[str, Any], stream: bool = False) -> dict[str, Any]:
 def run_case(port: int, case: dict[str, Any], mock_log: Path, stream: bool = False) -> dict[str, Any]:
     before = len(read_records(mock_log))
     status, headers, raw = post_chat(port, request_body(case, stream=stream))
+    assert_content_type(headers, stream, case["case_id"])
     records = read_records(mock_log)
     if len(records) != before + 1:
         raise AssertionError(f"{case['case_id']}: expected one mock request, got {len(records) - before}")
@@ -188,6 +252,8 @@ def run_case(port: int, case: dict[str, Any], mock_log: Path, stream: bool = Fal
         raise AssertionError(f"{case['case_id']}: mock model {mock['model']} != {case['expected_provider_model']}")
     if mock["body"].get("model") != case["expected_provider_model"]:
         raise AssertionError(f"{case['case_id']}: mock body model mismatch")
+    if stream:
+        assert_mock_include_usage(mock, case["case_id"])
     if not mock["authorization_present"]:
         raise AssertionError(f"{case['case_id']}: Authorization header missing")
     if mock["authorization_sha256"] != EXPECTED_AUTH_SHA256:
@@ -238,6 +304,7 @@ def run_tool_loop(port: int, mock_log: Path) -> dict[str, Any]:
     first_body = {"model": "step-router", "messages": messages, "tools": tools, "tool_choice": "auto", "max_tokens": 64}
     before = len(read_records(mock_log))
     status, headers, raw = post_chat(port, first_body)
+    assert_content_type(headers, False, "tool loop first turn")
     first_records = read_records(mock_log)
     if len(first_records) != before + 1:
         raise AssertionError("tool loop first turn did not reach mock once")
@@ -245,24 +312,35 @@ def run_tool_loop(port: int, mock_log: Path) -> dict[str, Any]:
     first = summarize_response(raw, stream=False)
     if status != 200 or first["finish_reason"] != "tool_calls":
         raise AssertionError("tool loop first turn did not return tool_calls")
+    if first["message"].get("role") != "assistant":
+        raise AssertionError("tool loop first turn assistant role mismatch")
     if headers.get("x-vsr-selected-model") != "step5" or headers.get("x-vsr-selected-decision") != "step5-default":
         raise AssertionError("tool loop first turn selected an unexpected route")
     if first_mock["model"] != "mock-step-5" or first_mock["path"] != "/step_plan/v1/chat/completions":
         raise AssertionError("tool loop first turn used an unexpected backend")
-    if first_mock["authorization_sha256"] != EXPECTED_AUTH_SHA256:
+    if not first_mock.get("authorization_present") or first_mock["authorization_sha256"] != EXPECTED_AUTH_SHA256:
         raise AssertionError("tool loop first turn Authorization fingerprint mismatch")
     if first_mock["tools"] != tools or first_mock["tool_choice"] != "auto" or normalized_messages(first_mock["messages"]) != normalized_messages(messages):
         raise AssertionError("tool loop first turn changed request fields")
     assert_complete_usage(first["usage"], "tool loop first turn")
     tool_calls = first["message"].get("tool_calls") or []
-    if not tool_calls or tool_calls[0]["id"] != "call_mock_1":
+    if not isinstance(tool_calls, list) or len(tool_calls) != 1:
+        raise AssertionError(f"tool loop expected exactly one tool call, got {len(tool_calls)}")
+    tool_call = tool_calls[0]
+    if not isinstance(tool_call, dict) or tool_call.get("type") != "function":
+        raise AssertionError("tool call type must be function")
+    function = tool_call.get("function")
+    if not isinstance(function, dict):
+        raise AssertionError("tool call function missing or malformed")
+    if tool_call.get("id") != "call_mock_1":
         raise AssertionError("tool loop lost tool_call id")
-    if tool_calls[0]["function"] != {"name": "lookup", "arguments": '{"term":"mock"}'}:
-        raise AssertionError("tool loop changed tool name or arguments")
+    if function != {"name": "lookup", "arguments": '{"term":"mock"}'}:
+        raise AssertionError("tool loop changed tool call function")
     messages = messages + [first["message"], {"role": "tool", "tool_call_id": "call_mock_1", "content": "found"}]
     second_body = {"model": "step-router", "messages": messages, "tools": tools, "tool_choice": "auto", "max_tokens": 64}
     before = len(read_records(mock_log))
     status, headers, raw = post_chat(port, second_body)
+    assert_content_type(headers, False, "tool loop second turn")
     records = read_records(mock_log)
     if len(records) != before + 1:
         raise AssertionError("tool loop second turn did not reach mock once")
@@ -270,6 +348,17 @@ def run_tool_loop(port: int, mock_log: Path) -> dict[str, Any]:
     second = summarize_response(raw, stream=False)
     if status != 200 or second["finish_reason"] != "stop" or second["content"] != "mock tool result received":
         raise AssertionError("tool loop final turn failed")
+    if second["message"].get("role") != "assistant":
+        raise AssertionError("tool loop second turn assistant role mismatch")
+    mock_body = mock.get("body") or {}
+    if mock.get("model") != "mock-step-5" or mock_body.get("model") != "mock-step-5":
+        raise AssertionError("tool loop second turn backend model mismatch")
+    if mock.get("path") != "/step_plan/v1/chat/completions":
+        raise AssertionError("tool loop second turn backend path mismatch")
+    if not mock.get("authorization_present") or mock.get("authorization_sha256") != EXPECTED_AUTH_SHA256:
+        raise AssertionError("tool loop second turn Authorization fingerprint mismatch")
+    if second.get("model") != "mock-step-5":
+        raise AssertionError("tool loop second turn response model mismatch")
     assert_complete_usage(second["usage"], "tool loop second turn")
     if normalized_messages(mock["messages"]) != normalized_messages(messages) or mock["tools"] != tools or mock["tool_choice"] != "auto":
         raise AssertionError("tool loop changed messages, tools, or tool_choice")
@@ -287,7 +376,9 @@ def run_tool_loop(port: int, mock_log: Path) -> dict[str, Any]:
 def run_stream_checks(port: int, cases: list[dict[str, Any]], mock_log: Path) -> dict[str, Any]:
     normal = next(case for case in cases if case["case_id"] == "zh-translate")
     row = run_case(port, normal, mock_log, stream=True)
-    _, _, raw = post_chat(port, request_body(normal, stream=True))
+    _, headers, raw = post_chat(port, request_body(normal, stream=True))
+    assert_content_type(headers, True, "SSE reasoning aliases")
+    assert_mock_include_usage(read_records(mock_log)[-1], "SSE reasoning aliases")
     if '"reasoning"' not in raw or '"reasoning_content"' not in raw:
         raise AssertionError("SSE reasoning aliases missing")
     if '"error"' in raw:
@@ -303,9 +394,11 @@ def run_stream_checks(port: int, cases: list[dict[str, Any]], mock_log: Path) ->
         "rationale": "mock error event",
     }
     before = len(read_records(mock_log))
-    _, _, error_raw = post_chat(port, request_body(error_case, stream=True))
+    _, headers, error_raw = post_chat(port, request_body(error_case, stream=True))
+    assert_content_type(headers, True, "SSE error event")
     if len(read_records(mock_log)) != before + 1:
         raise AssertionError("mock error request did not reach backend once")
+    assert_mock_include_usage(read_records(mock_log)[-1], "SSE error event")
     if '"error"' not in error_raw:
         raise AssertionError(f"SSE error event missing: {error_raw!r}")
     return {"normal_stream": row, "error_event": True, "reasoning_aliases": True, "reasoning_tokens": 3}
@@ -412,14 +505,19 @@ def main() -> int:
                     "cache_requests": cache_result["attempted"],
                 }
             finally:
-                if container_started:
-                    cleanup_ok = router.cleanup_owned_container(container_name, OWNER_LABEL, run_id)
-                if mock is not None:
-                    mock.terminate()
-                    try:
-                        mock.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        mock.kill()
+                try:
+                    if container_started:
+                        cleanup_ok = router.cleanup_owned_container(container_name, OWNER_LABEL, run_id)
+                finally:
+                    if mock is not None:
+                        try:
+                            mock.terminate()
+                        finally:
+                            try:
+                                mock.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                mock.kill()
+                                mock.wait()
             if not cleanup_ok:
                 raise AssertionError("router container cleanup failed")
             print(json.dumps(report_payload, ensure_ascii=False, indent=2))
