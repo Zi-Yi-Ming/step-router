@@ -109,11 +109,14 @@ The replay script keeps provenance explicit:
 State updates follow the production order:
 
 1. Decide using the current pre-decision estimate and prior state.
-2. If the replayed model matches the historical actual model and the request has usable successful usage, update that model's prefix state with the real `prompt_tokens`. Mock fixtures are marked `mock`; failed or missing usage is not promoted to observed state.
-3. If the policy diverges, do not use another model's actual usage as counterfactual evidence. Fixed-history replay adds only the recorded independent input increment; model-generated history is marked `unavailable` after divergence because the alternate assistant text cannot be reconstructed.
-4. F and G keep independent divergence flags and prompt estimates. State is isolated by `run_id`, `group`, and `repeat`; a mismatched `prefix_id` makes the sequence unavailable.
+2. If the replayed model matches the historical actual model and the request has usable successful usage, update that model's prefix state with the real `prompt_tokens`. Mock fixtures are marked `mock`; failed or missing usage leaves the previous valid prefix state untouched rather than replacing it with an estimate.
+3. If the policy diverges, do not use another model's actual usage as counterfactual evidence. Fixed-history replay adds only the recorded independent input increment. If `history_mode` is missing or invalid, replay does not assume fixed history and becomes `unavailable` after divergence; model-generated history is also unavailable because the alternate assistant text cannot be reconstructed.
+4. F and G keep independent divergence flags and prompt estimates. State is isolated by `run_id`, `group`, and `repeat`. Every row in a sequence must contain the same nonempty string `prefix_id`; a missing, invalid, or mismatched value makes the whole sequence unavailable.
+5. G replay loads `lookahead` from the run's `run.json`, so saved model-specific output expectations, retention, return probability, lookahead weight, and switch threshold are preserved. Older metadata without this object uses the documented default configuration.
 
-A regression test runs the production F engine and the historical replay on the same generated trajectory, requiring identical decisions before divergence.
+Replay rows separate `estimated_policy_cost` (F's 32-token expectation or G's saved model-specific expectation) from `estimated_cost_32_output`, the fixed 32-token control cost. `policy_expected_output_tokens` and `fixed_control_output_tokens` make the two bases explicit.
+
+Regression tests run the production F and G engines and the historical replay on the same generated trajectories, including missing usage and a saved non-default G configuration. They require identical model decisions and expected cached-prefix estimates.
 
 For Phase 2B after this correction:
 

@@ -286,7 +286,10 @@ def replay_run(path):
     records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     metadata_path = path.parent / "run.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
-    history_mode = metadata.get("history_mode", "fixed")
+    history_mode = metadata.get("history_mode")
+    if not isinstance(history_mode, str) or history_mode not in {"model", "fixed"}:
+        history_mode = None
+    g_config = _saved_lookahead_config(metadata)
     observed = []
     counterfactual = []
     for row in records:
@@ -335,11 +338,14 @@ def replay_run(path):
         sequences.setdefault(key, []).append(row)
     for (run_id, group, repeat), sequence in sequences.items():
         sequence.sort(key=lambda row: row.get("turn", 0))
-        prefix_ids = {row.get("prefix_id") for row in sequence if row.get("prefix_id") is not None}
-        prefix_id = next(iter(prefix_ids)) if len(prefix_ids) == 1 else None
-        prefix_valid = len(prefix_ids) == 1
+        prefix_ids = [row.get("prefix_id") for row in sequence]
+        prefix_valid = bool(prefix_ids) and all(
+            isinstance(value, str) and bool(value) and value == value.strip()
+            for value in prefix_ids
+        ) and len(set(prefix_ids)) == 1
+        prefix_id = prefix_ids[0] if prefix_valid else None
         f_seen: dict[str, int] = {}
-        g_state = LookaheadState(LookaheadConfig())
+        g_state = LookaheadState(g_config)
         g_previous = None
         f_diverged = False
         g_diverged = False
@@ -365,27 +371,38 @@ def replay_run(path):
                     prompt_source = "unavailable_after_divergence"
                 decision = None
                 expected_cached = None
+                policy_expected_output_tokens = None
+                estimated_policy_cost = None
                 estimated_cost = None
                 decision_status = "unavailable"
                 if prompt_estimate is not None:
                     if policy == "F":
                         decision = choose("F", index, prompt_estimate, f_seen)
                         expected_cached = min(prompt_estimate, f_seen.get(decision.model, 0))
+                        policy_expected_output_tokens = 32
+                        estimated_policy_cost = price(decision.model, prompt_estimate, expected_cached, 32)
                     else:
                         decision, details = g_state.decide(TRACE[index][0], prompt_estimate, g_previous)
                         expected_cached = details["expected_cached_tokens"][decision.model]
+                        policy_expected_output_tokens = g_config.expected_output_tokens_by_model[decision.model]
+                        estimated_policy_cost = details["immediate_costs"][decision.model]
                     estimated_cost = price(decision.model, prompt_estimate, expected_cached, 32)
                     decision_status = "estimated"
                 key = "step5" if decision is not None and decision.model == STEP else "step37-flash" if decision is not None else None
                 matched = key is not None and key == actual_model
-                observed_usable = matched and type(row.get("prompt_tokens")) is int and (row.get("mock") or row.get("ok"))
+                observed_usable = (
+                    matched
+                    and type(row.get("prompt_tokens")) is int
+                    and row["prompt_tokens"] >= 0
+                    and bool(row.get("ok"))
+                )
                 if decision is None:
                     state_update_source = "unavailable"
                 elif observed_usable:
                     state_update_source = "mock" if row.get("mock") else "observed"
-                elif matched and row.get("ok") and not row.get("mock"):
+                elif matched and row.get("ok"):
                     state_update_source = "estimated_missing_usage"
-                elif matched and not row.get("ok") and not row.get("mock"):
+                elif matched and not row.get("ok"):
                     state_update_source = "estimated_failed_observed_unused"
                 else:
                     state_update_source = "estimated_at_divergence" if not diverged else prompt_source
@@ -405,6 +422,9 @@ def replay_run(path):
                     "prompt_estimate": prompt_estimate,
                     "prompt_estimate_source": prompt_source,
                     "expected_cached_estimate": expected_cached,
+                    "policy_expected_output_tokens": policy_expected_output_tokens,
+                    "estimated_policy_cost": estimated_policy_cost,
+                    "fixed_control_output_tokens": 32,
                     "estimated_cost_32_output": estimated_cost,
                     "state_update_source": state_update_source,
                     "decision_status": decision_status,
@@ -413,18 +433,34 @@ def replay_run(path):
                 if decision is not None:
                     if observed_usable:
                         observed_prompt = row["prompt_tokens"]
-                    else:
+                    elif not matched:
                         observed_prompt = prompt_estimate
+                    else:
+                        observed_prompt = None
                     if policy == "F":
-                        f_seen[decision.model] = observed_prompt
+                        if observed_prompt is not None:
+                            f_seen[decision.model] = observed_prompt
                         f_prompt_estimate = prompt_estimate
                         f_diverged = f_diverged or not matched
                     else:
-                        g_state.observe(decision.model, observed_prompt)
+                        if observed_prompt is not None:
+                            g_state.observe(decision.model, observed_prompt)
                         g_previous = decision.model
                         g_prompt_estimate = prompt_estimate
                         g_diverged = g_diverged or not matched
     return observed, counterfactual, replay
+
+
+def _saved_lookahead_config(metadata):
+    raw = metadata.get("lookahead")
+    if raw is None:
+        return LookaheadConfig()
+    if not isinstance(raw, dict):
+        raise ValueError("saved lookahead configuration must be an object")
+    try:
+        return LookaheadConfig(**raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid saved lookahead configuration: {exc}") from exc
 
 
 def _logical_model(row):
