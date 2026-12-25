@@ -286,10 +286,10 @@ def replay_run(path):
     records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     metadata_path = path.parent / "run.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
-    history_mode = metadata.get("history_mode")
-    if not isinstance(history_mode, str) or history_mode not in {"model", "fixed"}:
-        history_mode = None
-    g_config = _saved_lookahead_config(metadata)
+    input_run_ids = {
+        row.get("run_id") for row in records
+        if isinstance(row.get("run_id"), str) and row.get("run_id")
+    }
     observed = []
     counterfactual = []
     for row in records:
@@ -319,6 +319,9 @@ def replay_run(path):
         })
         if data_kind == "successful_observed" and row.get("turn") == 3:
             cf_status, cf_reason, cf = _historical_cost(row, model, prompt, cached, 32)
+            if cf_status == "observed":
+                cf_status = "estimated"
+                cf_reason = "fixed_32_output_counterfactual"
             counterfactual.append({
                 "data_kind": "counterfactual_estimate",
                 "run_id": row.get("run_id"),
@@ -338,6 +341,9 @@ def replay_run(path):
         sequences.setdefault(key, []).append(row)
     for (run_id, group, repeat), sequence in sequences.items():
         sequence.sort(key=lambda row: row.get("turn", 0))
+        sequence_metadata = _metadata_for_run(metadata, run_id, input_run_ids)
+        history_mode = _history_mode(sequence_metadata)
+        g_config, g_config_source = _saved_lookahead_config(sequence_metadata)
         prefix_ids = [row.get("prefix_id") for row in sequence]
         prefix_valid = bool(prefix_ids) and all(
             isinstance(value, str) and bool(value) and value == value.strip()
@@ -416,6 +422,7 @@ def replay_run(path):
                     "prefix_id": prefix_id,
                     "prefix_valid": prefix_valid,
                     "history_mode": history_mode,
+                    "lookahead_config_source": g_config_source,
                     "policy": policy,
                     "actual_model": actual_model,
                     "replay_model": key,
@@ -451,14 +458,30 @@ def replay_run(path):
     return observed, counterfactual, replay
 
 
+def _metadata_for_run(metadata, run_id, input_run_ids):
+    if "run_id" in metadata:
+        metadata_run_id = metadata.get("run_id")
+        return metadata if isinstance(metadata_run_id, str) and metadata_run_id == run_id else {}
+    if len(input_run_ids) == 1 and run_id in input_run_ids:
+        return metadata
+    return {}
+
+
+def _history_mode(metadata):
+    history_mode = metadata.get("history_mode")
+    if not isinstance(history_mode, str) or history_mode not in {"model", "fixed"}:
+        return None
+    return history_mode
+
+
 def _saved_lookahead_config(metadata):
     raw = metadata.get("lookahead")
     if raw is None:
-        return LookaheadConfig()
+        return LookaheadConfig(), "default"
     if not isinstance(raw, dict):
         raise ValueError("saved lookahead configuration must be an object")
     try:
-        return LookaheadConfig(**raw)
+        return LookaheadConfig(**raw), "recorded"
     except (TypeError, ValueError) as exc:
         raise ValueError(f"invalid saved lookahead configuration: {exc}") from exc
 

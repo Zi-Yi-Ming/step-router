@@ -112,9 +112,9 @@ State updates follow the production order:
 2. If the replayed model matches the historical actual model and the request has usable successful usage, update that model's prefix state with the real `prompt_tokens`. Mock fixtures are marked `mock`; failed or missing usage leaves the previous valid prefix state untouched rather than replacing it with an estimate.
 3. If the policy diverges, do not use another model's actual usage as counterfactual evidence. Fixed-history replay adds only the recorded independent input increment. If `history_mode` is missing or invalid, replay does not assume fixed history and becomes `unavailable` after divergence; model-generated history is also unavailable because the alternate assistant text cannot be reconstructed.
 4. F and G keep independent divergence flags and prompt estimates. State is isolated by `run_id`, `group`, and `repeat`. Every row in a sequence must contain the same nonempty string `prefix_id`; a missing, invalid, or mismatched value makes the whole sequence unavailable.
-5. G replay loads `lookahead` from the run's `run.json`, so saved model-specific output expectations, retention, return probability, lookahead weight, and switch threshold are preserved. Older metadata without this object uses the documented default configuration.
+5. G replay loads `lookahead` from the run's `run.json`, so saved model-specific output expectations, retention, return probability, lookahead weight, and switch threshold are preserved. Metadata is applied only when its `run_id` matches the sequence. Legacy metadata without `run_id` is accepted only when the input contains one distinct run ID; otherwise each sequence uses unknown history mode and the documented default G configuration. `lookahead_config_source` marks whether the G configuration was `recorded` or `default`.
 
-Replay rows separate `estimated_policy_cost` (F's 32-token expectation or G's saved model-specific expectation) from `estimated_cost_32_output`, the fixed 32-token control cost. `policy_expected_output_tokens` and `fixed_control_output_tokens` make the two bases explicit.
+Replay rows separate `estimated_policy_cost` (F's 32-token expectation or G's saved model-specific expectation) from `estimated_cost_32_output`, the fixed 32-token control cost. `policy_expected_output_tokens` and `fixed_control_output_tokens` make the two bases explicit. A computable third-turn fixed-32 counterfactual has `cost_status=estimated`; missing or invalid usage remains `unavailable`.
 
 Regression tests run the production F and G engines and the historical replay on the same generated trajectories, including missing usage and a saved non-default G configuration. They require identical model decisions and expected cached-prefix estimates.
 
@@ -173,7 +173,7 @@ The baseline grid uses ideal output predictions: predicted and simulated actual 
 python scripts/compare_lookahead.py output-bias --out results/lookahead-output-bias.csv
 ```
 
-Biases from -50% to +100% are applied to simulated actual output tokens. Across 7,500 scenarios per bias, G vs F remained in 2,626–2,672 cheaper, 4,717 equal, and 111–157 more-expensive cases. G vs G0 remained in 309–320 cheaper, 7,046 equal, and 134–145 more-expensive cases. The broad pattern is stable, but the cost delta and switch threshold remain sensitive to output prediction error.
+Biases from -50% to +100% are applied to simulated actual output tokens. Across 7,500 scenarios per bias, G vs F remained in 2,626–2,672 cheaper, 4,717 equal, and 111–157 more-expensive cases. G vs G0 remained in 309–320 cheaper, 7,046 equal, and 134–145 more-expensive cases. The broad pattern is stable, but the realized cost delta changes with output prediction error. Because policy predictions remain fixed within each scenario, routing decisions and switch thresholds do not change.
 
 ## Reproduction
 

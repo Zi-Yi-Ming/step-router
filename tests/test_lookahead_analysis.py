@@ -91,6 +91,20 @@ class LookaheadAnalysisTests(unittest.TestCase):
         self.assertEqual({item["data_kind"] for item in replay}, {"counterfactual_estimate"})
         self.assertEqual({item["estimate_kind"] for item in replay}, {"policy_replay"})
 
+    def test_counterfactual_cost_status_distinguishes_estimated_and_unavailable(self):
+        rows = [
+            history_row(3, run_id="valid", prompt_tokens=1000, cached_tokens=200, completion_tokens=10, mock=False, observed=True),
+            history_row(3, run_id="missing", prompt_tokens=None, cached_tokens=None, completion_tokens=None, mock=False, observed=True),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_history(tmp, rows)
+            _, counterfactual, _ = replay_run(path)
+        by_run = {row["run_id"]: row for row in counterfactual}
+        self.assertEqual(by_run["valid"]["cost_status"], "estimated")
+        self.assertEqual(by_run["valid"]["cost_reason"], "fixed_32_output_counterfactual")
+        self.assertEqual(by_run["missing"]["cost_status"], "unavailable")
+        self.assertEqual(by_run["missing"]["cost_reason"], "missing_or_invalid_usage")
+
     def test_historical_replay_uses_observed_prompt_until_path_diverges(self):
         rows = [
             history_row(1, prompt_tokens=1000, estimated_input_tokens=900, mock=False, observed=True),

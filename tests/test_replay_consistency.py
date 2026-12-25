@@ -148,6 +148,67 @@ class ReplayConsistencyTests(unittest.TestCase):
                 self.assertIsNone(f_rows[2]["prompt_estimate"])
                 self.assertEqual(f_rows[2]["prompt_estimate_source"], "unavailable_after_divergence")
 
+    def test_history_mode_metadata_does_not_leak_across_run_ids(self):
+        rows = []
+        for run_id in ("r1", "r2"):
+            rows.extend([
+                history_row(1, run_id=run_id, prefix_id=f"{run_id}-p", prompt_tokens=1000, estimated_input_tokens=900),
+                history_row(2, run_id=run_id, prefix_id=f"{run_id}-p", prompt_tokens=2100, estimated_input_tokens=2000, estimated_input_delta_tokens=1100),
+                history_row(3, run_id=run_id, prefix_id=f"{run_id}-p", prompt_tokens=9999, estimated_input_tokens=9999, estimated_input_delta_tokens=500),
+            ])
+        cases = [
+            ({"run_id": "r1", "history_mode": "fixed"}, {"r1": "fixed", "r2": None}),
+            ({"history_mode": "fixed"}, {"r1": None, "r2": None}),
+            ({"run_id": "other", "history_mode": "fixed"}, {"r1": None, "r2": None}),
+        ]
+        for metadata, expected_modes in cases:
+            with self.subTest(metadata=metadata):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = write_history(tmp, rows, metadata)
+                    _, _, replay = replay_run(path)
+                f_rows = [row for row in replay if row["policy"] == "F" and row["turn"] == 3]
+                by_run = {row["run_id"]: row for row in f_rows}
+                self.assertEqual({run_id: row["history_mode"] for run_id, row in by_run.items()}, expected_modes)
+                self.assertEqual(by_run["r1"]["prompt_estimate"], 2500 if expected_modes["r1"] == "fixed" else None)
+                self.assertEqual(by_run["r2"]["prompt_estimate"], 2500 if expected_modes["r2"] == "fixed" else None)
+
+    def test_g_config_metadata_does_not_leak_across_run_ids(self):
+        rows = []
+        for run_id in ("r1", "r2"):
+            rows.extend([
+                history_row(1, run_id=run_id, prefix_id=f"{run_id}-p", prompt_tokens=30000, estimated_input_tokens=30000, estimated_input_delta_tokens=30000),
+                history_row(2, run_id=run_id, prefix_id=f"{run_id}-p", prompt_tokens=31000, estimated_input_tokens=31000, estimated_input_delta_tokens=1000),
+            ])
+        recorded = {
+            "run_id": "r1",
+            "history_mode": "fixed",
+            "lookahead": {
+                "return_probability": 1.0,
+                "cache_retention_probability": 1.0,
+                "lookahead_weight": 10.0,
+                "expected_output_tokens_by_model": {STEP: 32, FLASH: 32},
+                "minimum_switch_savings": 0.0,
+            },
+        }
+        cases = [
+            (recorded, {"r1": "recorded", "r2": "default"}),
+            ({"history_mode": "fixed", "lookahead": recorded["lookahead"]}, {"r1": "default", "r2": "default"}),
+            ({"run_id": "other", "history_mode": "fixed", "lookahead": recorded["lookahead"]}, {"r1": "default", "r2": "default"}),
+        ]
+        for metadata, expected_sources in cases:
+            with self.subTest(metadata=metadata):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = write_history(tmp, rows, metadata)
+                    _, _, replay = replay_run(path)
+                g_rows = [row for row in replay if row["policy"] == "G" and row["turn"] == 2]
+                by_run = {row["run_id"]: row for row in g_rows}
+                self.assertEqual(
+                    {run_id: row.get("lookahead_config_source") for run_id, row in by_run.items()},
+                    expected_sources,
+                )
+                self.assertEqual(by_run["r1"]["replay_model"], "step5" if expected_sources["r1"] == "recorded" else "step37-flash")
+                self.assertEqual(by_run["r2"]["replay_model"], "step5" if expected_sources["r2"] == "recorded" else "step37-flash")
+
     def test_prefix_validation_rejects_missing_invalid_or_mismatched_ids(self):
         missing_prefix = history_row(2)
         missing_prefix.pop("prefix_id")
