@@ -14,10 +14,11 @@ Observe how model switching interacts with prefix-cache reuse, token usage, TTFT
 | D | Step 5, Flash, Step 5, Flash | Alternating switches |
 | E | Preset complexity per turn | Heuristic routing prototype |
 | F | Complexity + prefix-cost estimate | Cache-aware cost prototype |
+| G | Complexity + prefix-cost estimate + one-step cache lookahead | Forward-looking cache-aware prototype |
 
-E and F use the same preset complexity labels. F estimates reusable prefix length from the previous prompt seen by each model. Estimates never replace observed cache fields.
+E, F, and G use the same preset complexity labels. F estimates reusable prefix length from the previous prompt seen by each model. G adds configurable retention, return probability, model-specific output estimates, and a future cache penalty. Estimates never replace observed cache fields. See [lookahead.md](lookahead.md) for the formula, assumptions, and offline comparison.
 
-The provider model ID check is based on the logical models in the complete request plan. A or B alone may use the same provider ID for both configured models; any plan containing both logical models, including `A,B`, `B,A`, C, D, E, or F, rejects identical provider IDs before transport is called.
+The provider model ID check is based on the logical models in the complete request plan. A or B alone may use the same provider ID for both configured models; any plan containing both logical models, including `A,B`, `B,A`, C, D, E, F, or G, rejects identical provider IDs before transport is called.
 
 ## Context and history
 
@@ -35,7 +36,7 @@ The provider model ID check is based on the logical models in the complete reque
 - Requests are serial.
 - Output is capped at 64 tokens by default for cache runs.
 
-`--groups` selects a comma-separated subset such as `A,C`; each item must be one single group name from A–F. Empty items and multi-character substrings such as `AB` are rejected before any request. The default remains A–D, or A–F with `--policies`.
+`--groups` selects a comma-separated subset such as `A,C`; each item must be one single group name from A–G. Empty items and multi-character substrings such as `AB` are rejected before any request. The default remains A–D, or A–F with `--policies`; G is explicit-only.
 
 `--reasoning-effort` is forwarded only when supplied and is otherwise omitted from the request payload. Step 5 accepts `low`, `medium`, `high`, `xhigh`, and `max`; Step 3.7 Flash accepts `low`, `medium`, and `high`. A mixed-model plan accepts only the intersection of the selected models' supported values. See the [Chat Completions API reference](https://platform.stepfun.com/docs/zh/api-reference/chat/chat-completion-create).
 
@@ -46,6 +47,10 @@ For replay and input audits, each request record includes `prefix_id`, `history_
 Before an F-group routing decision, the engine estimates the current input length independently of the current request's usage. The first turn uses a lightweight character-based estimate. Later turns start from the previous request's observed `prompt_tokens` and add an estimate for only the newly appended assistant and user messages. If the previous usage is missing, the full input falls back to a character-based estimate, while `estimated_input_delta_tokens` still counts only messages appended since the previous request. This includes newly inserted tool output without recounting tool output already present in history.
 
 The reusable-prefix estimate remains separate: it uses the previous observed prompt length for the same logical model, bounded by the estimated current input length. F-group records persist `estimated_input_tokens`, `estimated_input_delta_tokens`, `input_estimate_method`, `estimated_cached_tokens`, and `cache_estimate_method`. The current request's real usage is never used to make its own routing decision.
+
+### G-group lookahead
+
+G uses the same pre-routing input estimate as F. For each model it keeps the last observed prompt, bounded reusable prefix, context growth since last use, expected output tokens, and cache retention probability. It compares the immediate stay/switch costs and subtracts a weighted, return-probability-adjusted future cache penalty. High-complexity turns still force Step 5. G records the full decision breakdown in the `lookahead` field and its effective configuration in dry-run output and `run.json`.
 
 ## Metrics
 
@@ -127,6 +132,8 @@ Controlled offline examples:
 ```bash
 python -m step_router cache --dry-run --groups A,C --history-mode fixed --tool-output-turns 3 --task-mode information-extraction
 python -m step_router cache --mock --groups A,C --history-mode fixed --tool-output-turns 3 --task-mode information-extraction --stream
+python -m step_router cache --dry-run --groups G --context-tokens 8192
+python -m step_router cache --mock --groups G --context-tokens 8192 --history-mode fixed --tool-output-turns 3 --task-mode information-extraction --stream
 ```
 
 The dry run prints the request plan without contacting a provider. The mock run validates instrumentation only. A live run requires an explicit quota decision and the normal `--target` configuration; there is no automatic retry or endpoint fallback.
