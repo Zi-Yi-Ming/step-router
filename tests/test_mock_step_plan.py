@@ -51,6 +51,19 @@ class MockStepPlanTests(unittest.TestCase):
         self.assertEqual(choice["message"]["tool_calls"][0]["id"], "call_mock_1")
         self.assertEqual(choice["message"]["tool_calls"][0]["function"]["name"], "lookup")
 
+    def test_tool_choice_none_returns_text_instead_of_tool_call(self):
+        response = build_mock_response({
+            "model": "mock-step-5",
+            "messages": [{"role": "user", "content": "lookup this"}],
+            "tools": [TOOL],
+            "tool_choice": "none",
+        })
+        choice = response["choices"][0]
+        self.assertEqual(choice["finish_reason"], "stop")
+        self.assertNotIn("tool_calls", choice["message"])
+        self.assertIsInstance(choice["message"]["content"], str)
+        self.assertTrue(choice["message"]["content"].strip())
+
     def test_tool_result_gets_final_content(self):
         response = build_mock_response({
             "model": "mock-step-5",
@@ -118,6 +131,20 @@ class MockStepPlanTests(unittest.TestCase):
         tool_delta = next(chunk for chunk in chunks if chunk.get("choices") and chunk["choices"][0].get("delta", {}).get("tool_calls"))
         self.assertEqual(tool_delta["choices"][0]["delta"]["tool_calls"][0]["id"], "call_mock_1")
         self.assertTrue(any(chunk.get("choices") and chunk["choices"][0].get("finish_reason") == "tool_calls" for chunk in chunks))
+
+    def test_stream_tool_choice_none_has_no_tool_calls(self):
+        chunks = build_mock_stream_chunks({
+            "model": "mock-step-5",
+            "messages": [{"role": "user", "content": "lookup this"}],
+            "tools": [TOOL],
+            "tool_choice": "none",
+            "stream_options": {"include_usage": True},
+        })
+        deltas = [choice.get("delta", {}) for chunk in chunks for choice in chunk.get("choices") or []]
+        self.assertFalse(any(delta.get("tool_calls") for delta in deltas))
+        self.assertTrue(any(chunk.get("choices") and chunk["choices"][0].get("finish_reason") == "stop" for chunk in chunks))
+        content = "".join(delta.get("content", "") for delta in deltas)
+        self.assertTrue(content.strip())
 
     def test_stream_error_event_is_explicit(self):
         chunks = build_mock_stream_chunks({"model": "mock-flash", "messages": [{"role": "user", "content": "[MOCK_ERROR]"}]})

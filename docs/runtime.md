@@ -10,9 +10,10 @@ No real model request is required for development or tests. Mock and dry-run mod
 
 ## Quick start
 
-Python 3.12, standard library only:
+Python 3.12 and the declared PyYAML dependency for router-config validation:
 
 ```bash
+python -m pip install -r requirements.txt
 python -m step_router demo
 python -m step_router decide --complexity 0.2 --prompt 31000 --step-cached 30000 --output 32
 python -m unittest discover -s tests -v
@@ -20,7 +21,7 @@ python -m unittest discover -s tests -v
 
 The demo writes an interactive HTML report under `results/demo-*/report.html`.
 
-The offline demo needs only Python. Native `router validate` and `router start` additionally require the vLLM Semantic Router v0.5.0 CLI (`vllm-sr` on `PATH`, in a repository-local virtual environment, or selected by `VLLM_SR_BIN`) and a usable Docker daemon.
+The offline demo needs only Python. Native `router validate` and `router start` additionally require PyYAML, the vLLM Semantic Router v0.5.0 CLI (`vllm-sr` on `PATH`, in a repository-local virtual environment, or selected by `VLLM_SR_BIN`), and a usable Docker daemon.
 
 ## CLI
 
@@ -79,7 +80,7 @@ Rules:
 - Ordinary paid API paths are rejected.
 - Local verification uses only the optional `STEP_ROUTER_API_KEY` for the loopback gateway. The gateway reads its own provider key from its runtime environment.
 - Research keys and Step Plan keys are separate. The client does not fall back to `STEPTHESIS_API_KEY`.
-- The integration test uses a dummy key with a local mock server on port 18080.
+- The integration test uses a dummy key with a local mock server on a dynamically selected loopback port.
 - Step Code credential files are never read.
 
 ## vLLM Semantic Router
@@ -123,7 +124,7 @@ VLLM_SR_BIN=/path/to/vllm-sr python -m step_router router validate
 | F | Complexity threshold + prefix-cost estimate | dynamic |
 | G | Complexity threshold + prefix-cost + one-step cache lookahead | dynamic |
 
-E, F, and G are research prototypes. No classifier is trained and no performance advantage is claimed. G is explicit-only and does not change the default A–F policy set.
+E, F, and G are research prototypes. No classifier is trained and no performance advantage is claimed. Defaults are A–D (16 requests at one repeat), or A–F (24) with `--policies`. G is never implicit; select it explicitly with `--groups G` or an A–G list (28 requests at one repeat).
 
 ## Cache experiment
 
@@ -171,7 +172,7 @@ python -m step_router router validate
 python scripts/integration_mock.py
 ```
 
-`integration_mock.py` starts a local mock Step Plan backend and the real Router container, verifies the native dynamic entrypoint, both explicit aliases, preserved static entrypoints, tool calling, SSE, usage, authorization propagation, model selection, and `/step_plan/v1` path preservation, then cleans up the container and runtime config.
+`integration_mock.py` starts a local mock Step Plan backend and the real Router container, verifies the native dynamic entrypoint, both explicit aliases, preserved static entrypoints, tool calling, SSE, usage, authorization propagation, model selection, and `/step_plan/v1` path preservation, then cleans up the container and runtime config. Its final A–G cache regression is a separate Python in-process `_mock_transport` run: it validates experiment instrumentation and mock provenance, does not traverse the Router container or mock HTTP server, and is reported separately from Router upstream requests.
 
 ## Security and ignored artifacts
 

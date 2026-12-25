@@ -34,7 +34,7 @@ def _has_tool_result(body: dict[str, Any]) -> bool:
 
 
 def _wants_tool_call(body: dict[str, Any]) -> bool:
-    return bool(body.get("tools")) and not _has_tool_result(body)
+    return bool(body.get("tools")) and body.get("tool_choice") != "none" and not _has_tool_result(body)
 
 
 def _tool_name(body: dict[str, Any]) -> str:

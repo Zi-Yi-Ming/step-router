@@ -12,7 +12,7 @@ Phase 2B run `20261224T182123Z-96bf13` provides a controlled observation:
 - A4 reused 10,240 cached tokens.
 - The 1,024-token difference matches the inserted tool-output size, but a single run does not identify the provider-side cache-key or eviction mechanism.
 
-G is a research policy used by the separate A–G experiment runner in offline and live modes for testing whether a one-step future-cache penalty changes decisions in useful ways. It is not part of the native gateway data path, is not a learned router, and does not claim measured savings.
+G is a research policy supported by the experiment engine through explicit A–G group selection in offline and live modes, for testing whether a one-step future-cache penalty changes decisions in useful ways. It is not part of the native gateway data path, is not a learned router, and does not claim measured savings.
 
 ## F-policy audit
 

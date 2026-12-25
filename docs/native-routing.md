@@ -41,7 +41,7 @@ The rules support common Chinese and English phrases. They do not understand arb
 
 ## Start
 
-Prerequisites: Python 3.12, the vLLM Semantic Router v0.5.0 CLI (`vllm-sr` on `PATH`, in a repository-local virtual environment, or selected by `VLLM_SR_BIN`), and a usable Docker daemon. See [runtime setup](runtime.md) for details.
+Prerequisites: Python 3.12, PyYAML (`python -m pip install -r requirements.txt`), the vLLM Semantic Router v0.5.0 CLI (`vllm-sr` on `PATH`, in a repository-local virtual environment, or selected by `VLLM_SR_BIN`), and a usable Docker daemon. See [runtime setup](runtime.md) for details.
 
 ```bash
 export STEP_PLAN_API_KEY=...
@@ -49,7 +49,7 @@ python -m step_router router validate
 python -m step_router router start
 ```
 
-The rendered configuration is checked before Docker starts. Every backend endpoint must match the configured Step Plan base URL. Production mode accepts only:
+The rendered configuration is parsed as safe YAML and checked before Docker starts. Every `providers.models[].backend_refs[]` entry must contain a valid endpoint matching the configured Step Plan base URL; malformed structures and duplicate YAML keys are rejected. Production mode accepts only:
 
 ```text
 https://api.stepfun.com/step_plan/v1
@@ -142,7 +142,7 @@ VLLM_SR_BIN=/path/to/vllm-sr python -m step_router router validate
 python scripts/integration_mock.py
 ```
 
-The Docker integration uses the official v0.5.0 image, a local mock Step Plan backend, a unique container name, an owner label, dynamic ports, and temporary directories. It checks both response headers and the final request received by the mock backend.
+The Docker integration uses the official v0.5.0 image, a local mock Step Plan backend, a unique container name, an owner label, dynamic ports, and temporary directories. It checks both response headers and the final request received by the mock backend. The final A–G cache regression is a separate Python in-process mock run (28 requests); it does not traverse the Router container and is not real Step Plan evidence.
 
 ## Not yet validated
 

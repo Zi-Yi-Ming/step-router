@@ -4,9 +4,10 @@ Bug reports and experiment ideas are welcome in English or Chinese. Use a small 
 
 ## Local checks
 
-Use Python 3.12 from the repository root. These commands use only the standard library. The HTTP tests use a local loopback server.
+Use Python 3.12 from the repository root. Install the declared dependency for structured router-config validation. The HTTP tests use a local loopback server.
 
 ```bash
+python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 python -m step_router demo
 python -m step_router probe --target direct --size-k 8

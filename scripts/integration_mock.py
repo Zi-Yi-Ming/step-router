@@ -75,6 +75,8 @@ def parse_sse(raw: str) -> tuple[list[dict[str, Any]], bool]:
             done = True
             continue
         if data:
+            if done:
+                raise AssertionError("SSE data event after [DONE]")
             chunks.append(json.loads(data))
     return chunks, done
 
@@ -90,7 +92,7 @@ def summarize_response(raw: str, stream: bool) -> dict[str, Any]:
             "usage": payload.get("usage") or {},
             "content": (choice.get("message") or {}).get("content"),
             "done": True,
-            "error": False,
+            "error": "error" in payload,
             "reasoning": False,
         }
     chunks, done = parse_sse(raw)
@@ -101,7 +103,7 @@ def summarize_response(raw: str, stream: bool) -> dict[str, Any]:
     choice_states: dict[int, dict[str, Any]] = {}
     for chunk in chunks:
         model = chunk.get("model") or model
-        if chunk.get("error"):
+        if "error" in chunk:
             error = True
         if chunk.get("usage"):
             usage = chunk["usage"]
@@ -181,6 +183,58 @@ def read_records(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def assert_cache_mock_coverage(result: dict[str, Any]) -> dict[str, Any]:
+    expected_groups = list("ABCDEFG")
+    expected_requests = 28
+    if result.get("status") != "completed_mock":
+        raise AssertionError(f"cache mock status: {result.get('status')!r}")
+    if any(result.get(key) != expected_requests for key in ("planned", "attempted", "successful")):
+        raise AssertionError("cache mock must plan, attempt, and complete 28 requests")
+    if result.get("failed") != 0 or result.get("summary", {}).get("completed") is not True:
+        raise AssertionError("cache mock completion summary is incomplete")
+
+    folder = Path(result["folder"])
+    metadata = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+    if metadata.get("run_type") != "mock":
+        raise AssertionError("cache run is not marked as mock")
+    if metadata.get("groups") != expected_groups:
+        raise AssertionError(f"cache groups: {metadata.get('groups')!r}")
+    if metadata.get("planned_requests") != expected_requests or metadata.get("status") != "completed_mock":
+        raise AssertionError("cache metadata does not describe 28 completed mock requests")
+    if metadata.get("attempted") != expected_requests or metadata.get("successful") != expected_requests:
+        raise AssertionError("cache metadata request counts do not match 28 completed requests")
+    if metadata.get("failed") != 0 or metadata.get("completed") is not True:
+        raise AssertionError("cache metadata completion state is incomplete")
+
+    rows = read_records(folder / "turns.jsonl")
+    expected_slots = sorted(
+        (group, 0, turn)
+        for group in expected_groups
+        for turn in range(1, 5)
+    )
+    actual_slots = sorted(
+        (row.get("group"), row.get("repeat"), row.get("turn"))
+        for row in rows
+    )
+    if actual_slots != expected_slots:
+        raise AssertionError("cache groups must contain exactly four turns for every A–G group")
+    if not all(
+        row.get("ok") is True
+        and row.get("mock") is True
+        and row.get("observed") is False
+        and row.get("data_source") == "mock"
+        for row in rows
+    ):
+        raise AssertionError("cache run contains unsuccessful, observed, or non-mock records")
+
+    return {
+        "scope": "python_offline_mock",
+        "groups": expected_groups,
+        "requests": expected_requests,
+        "status": result["status"],
+    }
+
+
 def normalized_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     normalized = json.loads(json.dumps(messages, ensure_ascii=False))
     for message in normalized:
@@ -229,6 +283,33 @@ def request_body(case: dict[str, Any], stream: bool = False) -> dict[str, Any]:
     return body
 
 
+def assert_valid_tool_calls(tool_calls: Any, label: str) -> None:
+    if not isinstance(tool_calls, list):
+        raise AssertionError(f"{label}: tool calls must be a list")
+    for position, tool_call in enumerate(tool_calls):
+        prefix = f"{label}: tool call {position}"
+        if not isinstance(tool_call, dict):
+            raise AssertionError(f"{prefix} must be an object")
+        tool_call_id = tool_call.get("id")
+        if not isinstance(tool_call_id, str) or not tool_call_id.strip():
+            raise AssertionError(f"{prefix} id (tool_call_id) must be a non-empty string")
+        if tool_call.get("type") != "function":
+            raise AssertionError(f"{prefix} type must be function")
+        function = tool_call.get("function")
+        if not isinstance(function, dict):
+            raise AssertionError(f"{prefix} function must be an object")
+        name = function.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise AssertionError(f"{prefix} function.name must be a non-empty string")
+        arguments = function.get("arguments")
+        if not isinstance(arguments, str):
+            raise AssertionError(f"{prefix} function.arguments must be a JSON string")
+        try:
+            json.loads(arguments)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(f"{prefix} function.arguments must contain valid JSON") from exc
+
+
 def run_case(port: int, case: dict[str, Any], mock_log: Path, stream: bool = False) -> dict[str, Any]:
     before = len(read_records(mock_log))
     status, headers, raw = post_chat(port, request_body(case, stream=stream))
@@ -240,6 +321,9 @@ def run_case(port: int, case: dict[str, Any], mock_log: Path, stream: bool = Fal
     summary = summarize_response(raw, stream=stream)
     if status != 200:
         raise AssertionError(f"{case['case_id']}: HTTP {status}")
+    if summary["error"]:
+        response_kind = "SSE stream" if stream else "JSON response"
+        raise AssertionError(f"{case['case_id']}: {response_kind} contained an explicit error")
     if headers.get("x-vsr-selected-model") != case["expected_logical_model"]:
         raise AssertionError(f"{case['case_id']}: selected model {headers.get('x-vsr-selected-model')} != {case['expected_logical_model']}")
     if headers.get("x-vsr-selected-decision") != case["expected_decision"]:
@@ -272,11 +356,17 @@ def run_case(port: int, case: dict[str, Any], mock_log: Path, stream: bool = Fal
         raise AssertionError(f"{case['case_id']}: response model {summary['model']} != {case['expected_provider_model']}")
     if summary["finish_reason"] not in {"stop", "tool_calls"}:
         raise AssertionError(f"{case['case_id']}: invalid finish_reason {summary['finish_reason']}")
-    if summary["finish_reason"] == "tool_calls" and not summary["message"].get("tool_calls"):
+    message = summary["message"]
+    tool_calls = message.get("tool_calls")
+    if summary["finish_reason"] == "tool_calls" and (not isinstance(tool_calls, list) or not tool_calls):
         raise AssertionError(f"{case['case_id']}: tool_calls finish without tool_calls")
+    if tool_calls is not None:
+        assert_valid_tool_calls(tool_calls, case["case_id"])
+    if summary["finish_reason"] == "stop":
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise AssertionError(f"{case['case_id']}: stop response requires non-empty content")
     assert_complete_usage(summary["usage"], case["case_id"])
-    if stream and summary["error"]:
-        raise AssertionError(f"{case['case_id']}: normal SSE stream contained an error event")
     if stream and not summary["done"]:
         raise AssertionError(f"{case['case_id']}: missing [DONE]")
     return {
@@ -487,22 +577,26 @@ def main() -> int:
                 cache_result = cache.run_experiment(
                     {}, results_dir / "mock-cache", context_tokens=128, mock=True,
                     run_id="integration-" + run_id[:8],
+                    groups="A,B,C,D,E,F,G",
                 )
-                if cache_result["status"] != "completed_mock":
-                    raise AssertionError("mock cache run failed")
+                cache_mock = assert_cache_mock_coverage(cache_result)
                 report_payload = {
                     "status": "passed",
+                    "real_step_plan": False,
                     "run_id": run_id,
                     "container": container_name,
                     "router_image": router.IMAGE,
                     "models": sorted(expected_models),
+                    "router_integration": {
+                        "scope": "semantic_router_container_with_local_mock_upstream",
+                        "mock_upstream_requests": len(requests),
+                    },
                     "routing_cases": len(matrix),
                     "routing_matrix": matrix,
                     "tool_loop": tool_loop,
                     "stream_checks": stream_checks,
-                    "mock_requests": len(requests),
                     "connectivity": report["summary"],
-                    "cache_requests": cache_result["attempted"],
+                    "cache_mock": cache_mock,
                 }
             finally:
                 try:

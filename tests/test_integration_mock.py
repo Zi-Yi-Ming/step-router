@@ -60,6 +60,10 @@ def sse_raw(model: str = "mock-step-5") -> str:
         {"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1, "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
         {"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1, "model": model, "choices": [], "usage": USAGE},
     ]
+    return sse_raw_from_chunks(chunks)
+
+
+def sse_raw_from_chunks(chunks: list[dict]) -> str:
     return "".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks) + "data: [DONE]\n\n"
 
 
@@ -96,6 +100,67 @@ def request_body(stream: bool = False) -> dict:
 
 
 class IntegrationResponseTests(unittest.TestCase):
+    def assert_run_case_rejected(self, raw: str, pattern: str, stream: bool = False) -> None:
+        body = request_body(stream=stream)
+        headers = {**response_headers(), "content-type": "text/event-stream" if stream else "application/json"}
+        with patch.object(integration_mock, "post_chat", return_value=(200, headers, raw)), patch.object(
+            integration_mock, "read_records", side_effect=[[], [mock_record(body)]]
+        ):
+            with self.assertRaisesRegex(AssertionError, pattern):
+                integration_mock.run_case(1, CASE, Path("unused"), stream=stream)
+
+    def test_run_case_rejects_json_stop_without_non_empty_content(self):
+        for content in (None, "", " \n\t"):
+            with self.subTest(content=content):
+                raw = json.dumps(completion(message={"role": "assistant", "content": content}))
+                self.assert_run_case_rejected(raw, "non-empty content")
+
+    def test_run_case_rejects_sse_stop_without_non_empty_content(self):
+        chunks = [
+            {"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1, "model": "mock-step-5", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
+            {"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1, "model": "mock-step-5", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1, "model": "mock-step-5", "choices": [], "usage": USAGE},
+        ]
+        self.assert_run_case_rejected(sse_raw_from_chunks(chunks), "non-empty content", stream=True)
+
+    def test_run_case_rejects_json_error_with_normal_choices(self):
+        payload = completion()
+        payload["error"] = {"type": "server_error", "message": "explicit error"}
+        self.assert_run_case_rejected(json.dumps(payload), "error")
+
+    def test_run_case_rejects_malformed_tool_calls(self):
+        valid_call = {
+            "id": "call_mock_1",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": '{"term":"mock"}'},
+        }
+        invalid_calls = [
+            [{}],
+            [{**valid_call, "id": ""}],
+            [{**valid_call, "type": "custom"}],
+            [{**valid_call, "function": {"name": "", "arguments": "{}"}}],
+            [{**valid_call, "function": {"name": "lookup", "arguments": "{"}}],
+            [valid_call, {}],
+        ]
+        for tool_calls in invalid_calls:
+            with self.subTest(tool_calls=tool_calls):
+                payload = completion(
+                    message={"role": "assistant", "content": None, "tool_calls": tool_calls},
+                    finish_reason="tool_calls",
+                )
+                self.assert_run_case_rejected(json.dumps(payload), "tool call")
+
+    def test_run_case_rejects_sse_data_after_done(self):
+        late_chunk = {
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "mock-step-5",
+            "choices": [{"index": 0, "delta": {"content": "late"}, "finish_reason": None}],
+        }
+        raw = sse_raw() + "data: " + json.dumps(late_chunk) + "\n\n"
+        self.assert_run_case_rejected(raw, r"after \[DONE\]", stream=True)
+
     def test_run_case_requires_json_content_type(self):
         body = request_body()
         raw = json.dumps(completion())
@@ -283,7 +348,13 @@ class IntegrationCleanupTests(unittest.TestCase):
             patch.object(integration_mock, "run_tool_loop", return_value={}),
             patch.object(integration_mock, "run_stream_checks", return_value={}),
             patch.object(integration_mock, "read_records", return_value=records),
-            patch.object(integration_mock.cache, "run_experiment", return_value={"status": "completed_mock", "attempted": 0}),
+            patch.object(integration_mock.cache, "run_experiment", return_value={"status": "completed_mock", "attempted": 0}) as run_experiment,
+            patch.object(integration_mock, "assert_cache_mock_coverage", return_value={
+                "scope": "python_offline_mock",
+                "groups": list("ABCDEFG"),
+                "requests": 28,
+                "status": "completed_mock",
+            }),
             redirect_stderr(io.StringIO()) as stderr,
         ):
             result = integration_mock.main()
@@ -292,3 +363,4 @@ class IntegrationCleanupTests(unittest.TestCase):
         process.terminate.assert_called_once_with()
         self.assertEqual(process.wait.call_args_list, [call(timeout=10), call()])
         process.kill.assert_called_once_with()
+        self.assertEqual(run_experiment.call_args.kwargs["groups"], "A,B,C,D,E,F,G")

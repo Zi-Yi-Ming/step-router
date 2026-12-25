@@ -12,7 +12,7 @@ This project is independent of StepFun’s hosted service. The A–G experiment 
 
 Step Router now exposes a native `step-router` entrypoint backed by vLLM Semantic Router v0.5.0. Semantic Router evaluates deterministic Keyword, Conversation, and Context rules and selects `step-5` or `step-3.7-flash` before forwarding the request. Python does not select a model in the online path.
 
-Prerequisites: Python 3.12, the vLLM Semantic Router v0.5.0 CLI (`vllm-sr` on `PATH`, in a repository-local virtual environment, or selected by `VLLM_SR_BIN`), and a usable Docker daemon. See [runtime setup](docs/runtime.md) before continuing.
+Prerequisites: Python 3.12, PyYAML (`python -m pip install -r requirements.txt`), the vLLM Semantic Router v0.5.0 CLI (`vllm-sr` on `PATH`, in a repository-local virtual environment, or selected by `VLLM_SR_BIN`), and a usable Docker daemon. See [runtime setup](docs/runtime.md) before continuing.
 
 ```bash
 export STEP_PLAN_API_KEY=...
@@ -107,7 +107,7 @@ python -m step_router report path/to/cache-experiment.jsonl
 
 ## Local gateway
 
-Run the mock pipeline with `python -m step_router cache --mock --context-tokens 8192`. The optional Docker setup uses vLLM Semantic Router v0.5.0. `step-router` is the new native dynamic entrypoint. The original aliases remain static and `step-router-v2` still selects Step 5. The separate A–G experiment runner still selects models in live or mock E/F/G runs; it is not part of the native gateway data path.
+Run the Python-only mock pipeline with `python -m step_router cache --mock --context-tokens 8192`. It defaults to A–D (16 requests at one repeat); use `--groups A,B,C,D,E,F,G` for all seven groups (28 requests). The optional Docker setup uses vLLM Semantic Router v0.5.0. `step-router` is the new native dynamic entrypoint. The original aliases remain static and `step-router-v2` still selects Step 5. The separate experiment engine still selects models in live or mock E/F/G runs; it is not part of the native gateway data path.
 
 See [runtime setup](docs/runtime.md), [architecture](docs/architecture.md), the [experiment protocol](docs/experiment.md), and the [lookahead design](docs/lookahead.md) before running a live experiment.
 
@@ -125,6 +125,7 @@ See [runtime setup](docs/runtime.md), [architecture](docs/architecture.md), the 
 ## Development
 
 ```bash
+python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
