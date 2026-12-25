@@ -1,0 +1,371 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://step-router.test/schemas/semantic-routing-synthetic-v1.json",
+  "title": "Step Router synthetic semantic-routing dataset",
+  "description": "Schema for semantic-routing-synthetic-v1. Cross-record ID uniqueness and family split consistency require the focused stdlib validator described in README.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "dataset_version",
+    "source",
+    "seed",
+    "cases"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "dataset_version": {
+      "const": "semantic-routing-synthetic-v1"
+    },
+    "source": {
+      "const": "synthetic"
+    },
+    "seed": {
+      "const": 20261225
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 120,
+      "maxItems": 120,
+      "items": {
+        "$ref": "#/$defs/case"
+      }
+    }
+  },
+  "$defs": {
+    "model": {
+      "type": "string",
+      "enum": [
+        "step-5",
+        "step-3.7-flash"
+      ]
+    },
+    "message": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "content"
+          ],
+          "properties": {
+            "role": {
+              "type": "string",
+              "enum": [
+                "system",
+                "user",
+                "assistant"
+              ]
+            },
+            "content": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "role",
+            "content",
+            "tool_call_id"
+          ],
+          "properties": {
+            "role": {
+              "const": "tool"
+            },
+            "content": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tool_call_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "function"
+      ],
+      "properties": {
+        "type": {
+          "const": "function"
+        },
+        "function": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "description",
+            "parameters"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "description": {
+              "type": "string",
+              "minLength": 1
+            },
+            "parameters": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "family_id",
+        "language",
+        "category",
+        "messages",
+        "tools",
+        "difficulty",
+        "preferred_model",
+        "acceptable_models",
+        "requires_history",
+        "active_tool_loop",
+        "label_confidence",
+        "rationale",
+        "source",
+        "split",
+        "tags",
+        "explicit_model"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^sr-[0-9]{3}$"
+        },
+        "family_id": {
+          "type": "string",
+          "pattern": "^fam-[0-9]{3}$"
+        },
+        "language": {
+          "type": "string",
+          "enum": [
+            "zh",
+            "en",
+            "mixed"
+          ]
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "text",
+            "coding",
+            "reasoning",
+            "debugging",
+            "tool_calling",
+            "history"
+          ]
+        },
+        "messages": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/message"
+          }
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tool"
+          }
+        },
+        "difficulty": {
+          "type": "string",
+          "enum": [
+            "easy",
+            "medium",
+            "hard"
+          ]
+        },
+        "preferred_model": {
+          "$ref": "#/$defs/model"
+        },
+        "acceptable_models": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/model"
+          }
+        },
+        "requires_history": {
+          "type": "boolean"
+        },
+        "active_tool_loop": {
+          "type": "boolean"
+        },
+        "label_confidence": {
+          "type": "string",
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "const": "synthetic"
+        },
+        "split": {
+          "type": "string",
+          "enum": [
+            "development",
+            "test"
+          ]
+        },
+        "tags": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          }
+        },
+        "explicit_model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            null,
+            "step-5",
+            "step-3.7-flash"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "preferred_model": {
+                "const": "step-5"
+              }
+            },
+            "required": [
+              "preferred_model"
+            ]
+          },
+          "then": {
+            "properties": {
+              "acceptable_models": {
+                "contains": {
+                  "const": "step-5"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "preferred_model": {
+                "const": "step-3.7-flash"
+              }
+            },
+            "required": [
+              "preferred_model"
+            ]
+          },
+          "then": {
+            "properties": {
+              "acceptable_models": {
+                "contains": {
+                  "const": "step-3.7-flash"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "category": {
+                "const": "tool_calling"
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          "then": {
+            "properties": {
+              "tools": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "active_tool_loop": {
+                "const": true
+              }
+            },
+            "required": [
+              "active_tool_loop"
+            ]
+          },
+          "then": {
+            "properties": {
+              "tools": {
+                "minItems": 1
+              },
+              "tags": {
+                "contains": {
+                  "const": "active_tool_loop"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "requires_history": {
+                "const": true
+              }
+            },
+            "required": [
+              "requires_history"
+            ]
+          },
+          "then": {
+            "properties": {
+              "tags": {
+                "contains": {
+                  "const": "history_dependent"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "$comment": "JSON Schema cannot assert uniqueness of a property across array items or equality of split values for items sharing family_id. The focused Python/stdlib validator checks 120 unique ids, 60 two-case families, and one split per family."
+}
