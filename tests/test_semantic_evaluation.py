@@ -122,9 +122,12 @@ def native(case_id, selected_model=FLASH, selected_decision="flash-simple", **ov
     return row
 
 
-def native_for_case(case_row, **overrides):
+def native_for_case(
+    case_row, *, entrypoint="step-router",
+    execution_kind="native_rule_with_mock_upstream", **overrides,
+):
     aliases = {"step-5": "step-5-explicit", "step-3.7-flash": "step-3.7-flash-explicit"}
-    requested_model = aliases.get(case_row["explicit_model"], "step-router")
+    requested_model = aliases.get(case_row["explicit_model"], entrypoint)
     body = {
         "model": requested_model,
         "messages": case_row["messages"],
@@ -140,7 +143,7 @@ def native_for_case(case_row, **overrides):
         repeat_index=0,
         requested_model=requested_model,
         request_hash=canonical_hash(body),
-        execution_kind="native_rule_with_mock_upstream",
+        execution_kind=execution_kind,
     )
     row.update(overrides)
     return row
@@ -618,36 +621,71 @@ def write_policy(tmp, dataset_path, policy=None):
 
 
 class FrozenPolicyTests(unittest.TestCase):
-    def test_frozen_r2_accepts_real_rule_baseline_including_explicit_static_routes(self):
+    def test_frozen_r2_accepts_rule_baseline_record_format_including_explicit_static_routes(self):
         root = Path(__file__).resolve().parents[1]
+        cases = json.loads(
+            (root / "tests/fixtures/semantic_routing/cases.json").read_text(encoding="utf-8")
+        )["cases"]
+        cases = [row for row in cases if row["split"] == "test"]
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out"
+            r2_path = Path(tmp) / "r2.jsonl"
+            records = []
+            for row in cases:
+                explicit = row["explicit_model"]
+                selected = explicit or (FLASH if row["difficulty"] == "easy" else STEP)
+                decision_name = (
+                    "step5-static" if explicit == STEP else
+                    "flash-static" if explicit == FLASH else
+                    "flash-simple" if selected == FLASH else "step-hard"
+                )
+                records.append(native_for_case(
+                    row, selected_model=selected, selected_decision=decision_name,
+                ))
+            r2_path.write_text(
+                "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8",
+            )
             result = run_evaluation(
                 root / "tests/fixtures/semantic_routing/cases.json",
                 output,
                 split="test",
                 strategies=["R2"],
-                r2_results_path=root / "results/semantic-evaluation-20261225-baseline/native/r2-test.jsonl",
+                r2_results_path=r2_path,
                 policy_path=root / "config/semantic-routing-policy.json",
                 dry_run=True,
             )
             self.assertEqual(result["evaluation_mode"], "frozen_policy")
             self.assertEqual(result["policy"]["validation"], "verified")
+            self.assertEqual(result["status_counts"]["R2"]["ok"], 80)
             self.assertFalse(output.exists())
 
-    def test_frozen_r2_rejects_real_native_semantic_records(self):
+    def test_frozen_r2_rejects_native_semantic_record_format(self):
         root = Path(__file__).resolve().parents[1]
+        cases = json.loads(
+            (root / "tests/fixtures/semantic_routing/cases.json").read_text(encoding="utf-8")
+        )["cases"]
+        cases = [row for row in cases if row["split"] == "test"]
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out"
+            r2_path = Path(tmp) / "r2.jsonl"
+            records = [
+                native_for_case(
+                    row,
+                    entrypoint="step-router-semantic",
+                    execution_kind="native_model_runtime_with_mock_upstream",
+                )
+                for row in cases
+            ]
+            r2_path.write_text(
+                "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8",
+            )
             with self.assertRaisesRegex(EvaluationError, "execution_kind"):
                 run_evaluation(
                     root / "tests/fixtures/semantic_routing/cases.json",
                     output,
                     split="test",
                     strategies=["R2"],
-                    r2_results_path=(
-                        root / "results/semantic-evaluation-20261225-final/semantic-native-test-run1/r2-native.jsonl"
-                    ),
+                    r2_results_path=r2_path,
                     policy_path=root / "config/semantic-routing-policy.json",
                     dry_run=True,
                 )
