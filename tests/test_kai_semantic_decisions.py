@@ -131,6 +131,84 @@ class KaiDecisionRunnerTests(unittest.TestCase):
         self.assertEqual(record["model_sha256"], "runtime-sha")
         self.assertEqual(record["manifest_sha256"], "runtime-manifest")
 
+    def infer_http_identity(self, *, model=None, meta=None):
+        response = {
+            "answers": {"complexity": {
+                "type": "choice", "choice": "easy",
+                "probabilities": {"easy": 0.7, "medium": 0.2, "hard": 0.1},
+                "confidence": 0.55,
+            }},
+            "usage": {"input_tokens": 42, "output_tokens": 0},
+            "meta": meta or {},
+        }
+        if model is not None:
+            response["model"] = model
+        with patch.object(kai, "post_systemone", return_value=(200, response, {})):
+            return kai.infer_one_http(
+                "case-1", {"messages": [{"role": "user", "content": "hello"}], "tools": []},
+                "http://mock.invalid", "current-user",
+            )
+
+    def test_http_payload_and_meta_model_conflict_preserves_evidence_and_expected_observed(self):
+        expected = {"model_id": kai.MODEL_ID}
+        for payload_model, meta_model in (
+            ("other/model", kai.MODEL_ID),
+            (kai.MODEL_ID, "other/model"),
+        ):
+            with self.subTest(payload_model=payload_model, meta_model=meta_model):
+                record = self.infer_http_identity(model=payload_model, meta={"model_id": meta_model})
+                self.assertEqual(record["status"], "identity_mismatch")
+                self.assertIsNone(record["difficulty"])
+                self.assertIsNone(record["confidence"])
+                self.assertIsNone(record["probabilities"])
+                sources = {"payload": payload_model, "meta": meta_model}
+                self.assertEqual(record["model_id_sources"], sources)
+                validation = kai.validate_identity(record, expected)
+                self.assertEqual(validation["status"], "conflict")
+                self.assertEqual(validation["missing_fields"], [])
+                self.assertEqual(validation["conflicts"]["model_id"], {
+                    "expected": kai.MODEL_ID,
+                    "observed": meta_model,
+                    "sources": sources,
+                })
+                self.assertEqual(record["expected_model_identity"], expected)
+                self.assertEqual(record["observed_model_identity"], {"model_id": meta_model})
+
+    def test_http_payload_only_model_identity_is_legitimate(self):
+        meta = {
+            "revision": kai.MODEL_REVISION,
+            "model_sha256": kai.EXPECTED_MODEL_SHA256,
+            "manifest_sha256": kai.EXPECTED_MANIFEST_SHA256,
+        }
+        record = self.infer_http_identity(model=kai.MODEL_ID, meta=meta)
+        expected = {"model_id": kai.MODEL_ID, **meta}
+        self.assertEqual(record["status"], "ok")
+        self.assertEqual(record["model_id"], kai.MODEL_ID)
+        self.assertEqual(kai.validate_identity(record, expected)["status"], "matched")
+
+    def test_http_meta_only_short_model_identity_is_legitimate(self):
+        meta = {
+            "model_id": "Decision-2.0-Kai-0.6B",
+            "revision": kai.MODEL_REVISION,
+            "model_sha256": kai.EXPECTED_MODEL_SHA256,
+            "manifest_sha256": kai.EXPECTED_MANIFEST_SHA256,
+        }
+        record = self.infer_http_identity(meta=meta)
+        expected = {"model_id": kai.MODEL_ID, **{key: value for key, value in meta.items() if key != "model_id"}}
+        self.assertEqual(record["status"], "ok")
+        self.assertEqual(record["model_id"], "Decision-2.0-Kai-0.6B")
+        self.assertEqual(kai.validate_identity(record, expected)["status"], "matched")
+
+    def test_http_full_and_short_model_ids_are_compatible_in_either_source(self):
+        for payload_model, meta_model in (
+            (kai.MODEL_ID, "Decision-2.0-Kai-0.6B"),
+            ("Decision-2.0-Kai-0.6B", kai.MODEL_ID),
+        ):
+            with self.subTest(payload_model=payload_model, meta_model=meta_model):
+                record = self.infer_http_identity(model=payload_model, meta={"model_id": meta_model})
+                self.assertEqual(record["status"], "ok")
+                self.assertEqual(kai.validate_identity(record, {"model_id": kai.MODEL_ID})["status"], "matched")
+
     def test_windows_fingerprint_preserves_real_file_digests(self):
         identity = {"files_sha256": {r"backbone\model.bin": "abc"}}
         expected = kai.canonical_hash({"backbone/model.bin": "abc"})
@@ -506,6 +584,57 @@ class KaiDecisionRunRegressionTests(unittest.TestCase):
         decisions = [json.loads(line) for line in self._latest_decisions_path("direct").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(decisions[0]["status"], "identity_mismatch")
         self.assertEqual(metadata["status"], "completed_with_failures")
+
+    def test_direct_pinned_manifest_hash_conflict_is_not_successful(self):
+        for manifest in (
+            {
+                "repo_id": kai.MODEL_ID,
+                "revision": kai.MODEL_REVISION,
+                "manifest_sha256": "f" * 64,
+                "identity": {"model_sha256": kai.EXPECTED_MODEL_SHA256},
+            },
+            {
+                "repo_id": kai.MODEL_ID,
+                "revision": kai.MODEL_REVISION,
+                "identity": {
+                    "model_sha256": kai.EXPECTED_MODEL_SHA256,
+                    "manifest_sha256": "f" * 64,
+                },
+            },
+        ):
+            with self.subTest(manifest=manifest):
+                metadata = self.run_direct([self.record("case-1")], manifest=manifest)
+                decisions = [json.loads(line) for line in self._latest_decisions_path("direct").read_text(encoding="utf-8").splitlines()]
+                decision = decisions[0]
+                self.assertEqual(decision["status"], "identity_mismatch")
+                self.assertEqual(decision["manifest_sha256"], "f" * 64)
+                self.assertEqual(decision["expected_model_identity"]["manifest_sha256"], kai.EXPECTED_MANIFEST_SHA256)
+                self.assertEqual(decision["observed_model_identity"]["manifest_sha256"], "f" * 64)
+                self.assertEqual(decision["identity_validation"]["conflicts"]["manifest_sha256"], {
+                    "expected": kai.EXPECTED_MANIFEST_SHA256,
+                    "observed": "f" * 64,
+                })
+                self.assertEqual(metadata["status"], "completed_with_failures")
+                self.assertEqual(metadata["failed_attempts"], 1)
+
+    def test_direct_pinned_missing_manifest_hash_remains_missing_not_matched(self):
+        manifest = {
+            "repo_id": kai.MODEL_ID,
+            "revision": kai.MODEL_REVISION,
+            "identity": {"model_sha256": kai.EXPECTED_MODEL_SHA256},
+        }
+        metadata = self.run_direct([self.record("case-1")], manifest=manifest)
+        decisions = [json.loads(line) for line in self._latest_decisions_path("direct").read_text(encoding="utf-8").splitlines()]
+        decision = decisions[0]
+        self.assertEqual(decision["status"], "ok")
+        self.assertIsNone(decision["manifest_sha256"])
+        self.assertEqual(decision["expected_model_identity"]["manifest_sha256"], kai.EXPECTED_MANIFEST_SHA256)
+        self.assertIsNone(decision["observed_model_identity"]["manifest_sha256"])
+        self.assertEqual(decision["identity_validation"]["status"], "missing")
+        self.assertEqual(decision["identity_validation"]["missing_fields"], ["manifest_sha256"])
+        self.assertEqual(decision["identity_validation"]["conflicts"], {})
+        self.assertEqual(metadata["identity_validation"]["status"], "missing")
+        self.assertEqual(metadata["identity_validation"]["missing_fields"], ["manifest_sha256"])
 
     def test_served_model_card_still_requires_pinned_hash_ready_and_one_model(self):
         for cards in (

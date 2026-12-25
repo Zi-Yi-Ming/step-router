@@ -34,6 +34,12 @@ CASE_FIELDS = (
     "preferred_model", "acceptable_models", "requires_history", "active_tool_loop",
     "label_confidence", "rationale", "source", "split", "tags", "explicit_model",
 )
+NATIVE_RULE_SOURCE = "native-router-v0.5.0"
+NATIVE_RULE_EXECUTION_KIND = "native_rule_with_mock_upstream"
+EXPLICIT_MODEL_ALIASES = {
+    "step-5": "step-5-explicit",
+    "step-3.7-flash": "step-3.7-flash-explicit",
+}
 
 
 def _require(mapping: Any, key: str, context: str) -> Any:
@@ -170,7 +176,8 @@ def load_jsonl(path: str | Path, kind: str) -> tuple[dict[str, dict[str, Any]], 
         except json.JSONDecodeError as exc:
             failures.append({"input": kind, "line": line_number, "reason": f"invalid_json: {exc.msg}"})
             continue
-        if not isinstance(record, dict) or not isinstance(record.get("id"), str) or not record["id"]:
+        if (not isinstance(record, dict) or not isinstance(record.get("id"), str)
+                or not record["id"].strip()):
             failures.append({"input": kind, "line": line_number, "reason": "missing_or_invalid_id"})
             continue
         if record["id"] in records:
@@ -193,7 +200,8 @@ def _index_observations(
     else:
         records = {}
         for index, record in enumerate(observations):
-            if not isinstance(record, dict) or not isinstance(record.get("id"), str) or not record["id"]:
+            if (not isinstance(record, dict) or not isinstance(record.get("id"), str)
+                    or not record["id"].strip()):
                 failures.append({"input": kind, "index": index, "reason": "missing_or_invalid_id"})
                 continue
             if record["id"] in records:
@@ -327,10 +335,122 @@ def _canonical_hash(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _native_request_body(case: dict[str, Any]) -> dict[str, Any]:
+    explicit = case["explicit_model"]
+    body = {
+        "model": EXPLICIT_MODEL_ALIASES.get(explicit, "step-router"),
+        "messages": case.get("messages") or [],
+        "max_tokens": 64,
+        "temperature": 0,
+        "stream": False,
+    }
+    if case.get("tools"):
+        body["tools"] = case["tools"]
+    return body
+
+
+def _validate_native_observation_identity(
+    case: dict[str, Any], record: dict[str, Any]
+) -> None:
+    case_id = case["id"]
+    repeat_index = record.get("repeat_index")
+    if repeat_index is None:
+        raise EvaluationError(
+            f"frozen policy r2_results {case_id}: missing repeat_index; identity is unverifiable"
+        )
+    if type(repeat_index) is not int or repeat_index != 0:
+        raise EvaluationError(
+            f"frozen policy r2_results {case_id}: repeat_index must be 0"
+        )
+    body = _native_request_body(case)
+    expected = {
+        "execution_kind": NATIVE_RULE_EXECUTION_KIND,
+        "requested_model": body["model"],
+        "source": NATIVE_RULE_SOURCE,
+        "request_hash": _canonical_hash(body),
+    }
+    for field, expected_value in expected.items():
+        actual = record.get(field)
+        if actual is None:
+            raise EvaluationError(
+                f"frozen policy r2_results {case_id}: missing {field}; identity is unverifiable"
+            )
+        if actual != expected_value:
+            raise EvaluationError(f"frozen policy r2_results {case_id}: {field} mismatch")
+
+
+def _reject_frozen_input_failures(failures: list[dict[str, Any]]) -> None:
+    if not failures:
+        return
+    failure = failures[0]
+    location = failure.get("line", failure.get("index", "?"))
+    case_id = f" {failure['id']!r}" if "id" in failure else ""
+    raise EvaluationError(
+        f"frozen policy {failure['input']} input{case_id} at {location}: {failure['reason']}"
+    )
+
+
 def _identity_equal(field: str, observed: Any, expected: Any) -> bool:
     if field == "model_id" and isinstance(observed, str) and isinstance(expected, str):
         return observed == expected or ("/" not in observed and observed == expected.rsplit("/", 1)[-1])
     return observed == expected
+
+
+def _validate_decision_identity_consistency(
+    case_id: str, record: dict[str, Any], expected_identity: dict[str, str]
+) -> None:
+    for source_name in ("expected_model_identity", "observed_model_identity", "runtime_meta"):
+        source = record.get(source_name)
+        if source is None:
+            continue
+        if not isinstance(source, dict):
+            raise EvaluationError(
+                f"frozen policy decision {case_id}: {source_name} must be an object"
+            )
+        for field, expected in expected_identity.items():
+            actual = source.get(field)
+            if actual in (None, ""):
+                continue
+            if not _identity_equal(field, actual, expected):
+                raise EvaluationError(
+                    f"frozen policy decision {case_id}: {source_name}.{field} mismatch"
+                )
+
+    sources = record.get("model_id_sources")
+    if sources is not None:
+        if not isinstance(sources, dict):
+            raise EvaluationError(
+                f"frozen policy decision {case_id}: model_id_sources must be an object"
+            )
+        payload_model = sources.get("payload")
+        meta_model = sources.get("meta")
+        if payload_model not in (None, "") and meta_model not in (None, ""):
+            if not (
+                _identity_equal("model_id", payload_model, meta_model)
+                or _identity_equal("model_id", meta_model, payload_model)
+            ):
+                raise EvaluationError(
+                    f"frozen policy decision {case_id}: model_id_sources conflict"
+                )
+        for source_name, actual in sources.items():
+            if actual in (None, ""):
+                continue
+            expected = expected_identity.get("model_id")
+            if expected is not None and not _identity_equal("model_id", actual, expected):
+                raise EvaluationError(
+                    f"frozen policy decision {case_id}: model_id_sources.{source_name} mismatch"
+                )
+
+    validation = record.get("identity_validation")
+    if validation is not None:
+        if not isinstance(validation, dict):
+            raise EvaluationError(
+                f"frozen policy decision {case_id}: identity_validation must be an object"
+            )
+        if validation.get("status") == "conflict" or validation.get("conflicts"):
+            raise EvaluationError(
+                f"frozen policy decision {case_id}: identity_validation conflict"
+            )
 
 
 def _decision_state(case: dict[str, Any], input_view: str) -> Any:
@@ -443,6 +563,11 @@ def _validate_frozen_policy(
                 _require(model, "model_sha256", "frozen policy.model"), "frozen policy.model.model_sha256"
             ),
         }
+        expected_nested_identity = dict(expected_identity)
+        if "manifest_sha256" in model:
+            expected_nested_identity["manifest_sha256"] = _validate_sha256(
+                model["manifest_sha256"], "frozen policy.model.manifest_sha256"
+            )
         decision_policy = _policy_mapping(policy, "decision", "frozen policy")
         input_view = _policy_string(decision_policy, "input_view", "frozen policy.decision")
         if input_view not in {"current-user", "request-json"}:
@@ -471,6 +596,15 @@ def _validate_frozen_policy(
                 expected_decision[key] = decision_policy[key]
         for record in selected_decisions:
             case_id = record.get("id", "<unknown>")
+            repeat_index = record.get("repeat_index")
+            if repeat_index is None:
+                raise EvaluationError(
+                    f"frozen policy decision {case_id}: missing repeat_index; identity is unverifiable"
+                )
+            if type(repeat_index) is not int or repeat_index != 0:
+                raise EvaluationError(
+                    f"frozen policy decision {case_id}: repeat_index must be 0"
+                )
             for key, expected in {**expected_identity, **expected_decision}.items():
                 actual = record.get(key)
                 if actual is None:
@@ -479,6 +613,9 @@ def _validate_frozen_policy(
                     )
                 if not _identity_equal(key, actual, expected):
                     raise EvaluationError(f"frozen policy decision {case_id}: {key} mismatch")
+            _validate_decision_identity_consistency(
+                case_id, record, expected_nested_identity
+            )
             case = case_by_id[case_id]
             state = _decision_state(case, input_view)
             expected_prompt_hashes = {
@@ -508,6 +645,8 @@ def _validate_frozen_policy(
             raise EvaluationError(
                 f"frozen policy r2_results are unverifiable: missing records {missing_native}"
             )
+        for case_id in sorted(case_ids):
+            _validate_native_observation_identity(case_by_id[case_id], native_results[case_id])
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -690,6 +829,10 @@ def run_evaluation(
     if any(strategy not in STRATEGIES for strategy in requested):
         raise EvaluationError("strategies contains an unknown strategy")
     selected_strategies = [strategy for strategy in STRATEGIES if strategy in requested]
+    needs_decisions = any(strategy in {"R3", "R4"} for strategy in selected_strategies)
+    needs_native = "R2" in selected_strategies or (
+        "R4" in selected_strategies and hybrid_mode == "rule_simple_review"
+    )
 
     policy = None
     if policy_path is not None:
@@ -703,12 +846,18 @@ def run_evaluation(
     decisions: dict[str, dict[str, Any]] = {}
     native_results: dict[str, dict[str, Any]] = {}
     input_failures: list[dict[str, Any]] = []
-    if decisions_path is not None:
+    decisions_loaded = decisions_path is not None and (policy is None or needs_decisions)
+    native_loaded = r2_results_path is not None and (policy is None or needs_native)
+    if decisions_loaded:
         decisions, failures = load_jsonl(decisions_path, "decisions")
         input_failures.extend(failures)
-    if r2_results_path is not None:
+        if policy is not None:
+            _reject_frozen_input_failures(failures)
+    if native_loaded:
         native_results, failures = load_jsonl(r2_results_path, "r2_results")
         input_failures.extend(failures)
+        if policy is not None:
+            _reject_frozen_input_failures(failures)
 
     if policy is not None:
         _validate_frozen_policy(
@@ -735,6 +884,8 @@ def run_evaluation(
         seed=seed,
     )
     result["input_failures"] = input_failures + result["input_failures"]
+    if policy is not None:
+        _reject_frozen_input_failures(result["input_failures"])
 
     dataset_info = {
         "path": str(dataset_path),
@@ -783,20 +934,19 @@ def run_evaluation(
         ),
     }
     skips: list[dict[str, Any]] = []
-    if decisions_path is not None and result["missing_records"]["decisions"]:
+    if decisions_loaded and result["missing_records"]["decisions"]:
         skips.append({
             "type": "skip", "input": "decisions",
             "case_ids": result["missing_records"]["decisions"], "reason": "missing_records",
         })
-    if r2_results_path is not None and result["missing_records"]["r2_results"]:
+    if native_loaded and result["missing_records"]["r2_results"]:
         skips.append({
             "type": "skip", "input": "r2_results",
             "case_ids": result["missing_records"]["r2_results"], "reason": "missing_records",
         })
-    if decisions_path is None and any(strategy in {"R3", "R4"} for strategy in selected_strategies):
+    if decisions_path is None and needs_decisions:
         skips.append({"type": "skip", "strategies": ["R3", "R4"], "reason": "decisions_not_supplied"})
-    if r2_results_path is None and ("R2" in selected_strategies or
-                                    (hybrid_mode == "rule_simple_review" and "R4" in selected_strategies)):
+    if r2_results_path is None and needs_native:
         affected = ["R2"] if "R2" in selected_strategies else []
         if hybrid_mode == "rule_simple_review" and "R4" in selected_strategies:
             affected.append("R4")

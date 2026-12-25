@@ -100,6 +100,7 @@ def decision(case_id, difficulty="easy", confidence=0.9, **overrides):
         "question_profile": QUESTION_PROFILE,
         "input_view": INPUT_VIEW,
         "prompt_hash": prompt_hash(case(case_id)),
+        "repeat_index": 0,
         "latency_ms": 12.5,
         "error": None,
     }
@@ -117,6 +118,30 @@ def native(case_id, selected_model=FLASH, selected_decision="flash-simple", **ov
         "source": "native-router-unit-test",
         "error": None,
     }
+    row.update(overrides)
+    return row
+
+
+def native_for_case(case_row, **overrides):
+    aliases = {"step-5": "step-5-explicit", "step-3.7-flash": "step-3.7-flash-explicit"}
+    requested_model = aliases.get(case_row["explicit_model"], "step-router")
+    body = {
+        "model": requested_model,
+        "messages": case_row["messages"],
+        "max_tokens": 64,
+        "temperature": 0,
+        "stream": False,
+    }
+    if case_row["tools"]:
+        body["tools"] = case_row["tools"]
+    row = native(
+        case_row["id"],
+        source="native-router-v0.5.0",
+        repeat_index=0,
+        requested_model=requested_model,
+        request_hash=canonical_hash(body),
+        execution_kind="native_rule_with_mock_upstream",
+    )
     row.update(overrides)
     return row
 
@@ -539,8 +564,8 @@ def write_inputs(tmp, cases):
     dataset_path.write_text(json.dumps(dataset(cases)), encoding="utf-8")
     decisions = [decision(row["id"], row["difficulty"], prompt_hash=prompt_hash(row)) for row in cases]
     decisions_path.write_text("".join(json.dumps(row) + "\n" for row in decisions), encoding="utf-8")
-    r2_rows = [native(row["id"], selected_model=FLASH if row["difficulty"] == "easy" else STEP,
-                      selected_decision="flash-simple" if row["difficulty"] == "easy" else "step-hard")
+    r2_rows = [native_for_case(row, selected_model=FLASH if row["difficulty"] == "easy" else STEP,
+                               selected_decision="flash-simple" if row["difficulty"] == "easy" else "step-hard")
                for row in cases]
     r2_path.write_text("".join(json.dumps(row) + "\n" for row in r2_rows), encoding="utf-8")
     return dataset_path, decisions_path, r2_path
@@ -593,6 +618,259 @@ def write_policy(tmp, dataset_path, policy=None):
 
 
 class FrozenPolicyTests(unittest.TestCase):
+    def test_frozen_r2_accepts_real_rule_baseline_including_explicit_static_routes(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            result = run_evaluation(
+                root / "tests/fixtures/semantic_routing/cases.json",
+                output,
+                split="test",
+                strategies=["R2"],
+                r2_results_path=root / "results/semantic-evaluation-20261225-baseline/native/r2-test.jsonl",
+                policy_path=root / "config/semantic-routing-policy.json",
+                dry_run=True,
+            )
+            self.assertEqual(result["evaluation_mode"], "frozen_policy")
+            self.assertEqual(result["policy"]["validation"], "verified")
+            self.assertFalse(output.exists())
+
+    def test_frozen_r2_rejects_real_native_semantic_records(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            with self.assertRaisesRegex(EvaluationError, "execution_kind"):
+                run_evaluation(
+                    root / "tests/fixtures/semantic_routing/cases.json",
+                    output,
+                    split="test",
+                    strategies=["R2"],
+                    r2_results_path=(
+                        root / "results/semantic-evaluation-20261225-final/semantic-native-test-run1/r2-native.jsonl"
+                    ),
+                    policy_path=root / "config/semantic-routing-policy.json",
+                    dry_run=True,
+                )
+            self.assertFalse(output.exists())
+
+    def test_frozen_r2_accepts_both_explicit_aliases_and_rejects_automatic_semantic_alias(self):
+        for explicit_model, alias, decision_name in (
+            ("step-5", "step-5-explicit", "step5-static"),
+            ("step-3.7-flash", "step-3.7-flash-explicit", "flash-static"),
+        ):
+            with self.subTest(explicit_model=explicit_model), tempfile.TemporaryDirectory() as tmp:
+                case_row = case("a", explicit_model=explicit_model)
+                dataset_path = Path(tmp) / "cases.json"
+                dataset_path.write_text(json.dumps(dataset([case_row])), encoding="utf-8")
+                r2_path = Path(tmp) / "r2.jsonl"
+                record = native_for_case(
+                    case_row,
+                    selected_model=explicit_model,
+                    selected_decision=decision_name,
+                )
+                r2_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                run = run_evaluation(
+                    dataset_path, Path(tmp) / "out", strategies=["R2"],
+                    r2_results_path=r2_path, policy_path=write_policy(tmp, dataset_path),
+                )
+                self.assertEqual(run["policy"]["validation"], "verified")
+                self.assertEqual(record["requested_model"], alias)
+
+                record["requested_model"] = "step-router-semantic"
+                r2_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(EvaluationError, "requested_model"):
+                    run_evaluation(
+                        dataset_path, Path(tmp) / "out-semantic", strategies=["R2"],
+                        r2_results_path=r2_path, policy_path=write_policy(tmp, dataset_path),
+                    )
+
+    def test_frozen_r2_rejects_request_hash_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case_row = case("a")
+            dataset_path = Path(tmp) / "cases.json"
+            dataset_path.write_text(json.dumps(dataset([case_row])), encoding="utf-8")
+            r2_path = Path(tmp) / "r2.jsonl"
+            record = native_for_case(case_row, request_hash="0" * 64)
+            r2_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(EvaluationError, "request_hash"):
+                run_evaluation(
+                    dataset_path, Path(tmp) / "out", strategies=["R2"],
+                    r2_results_path=r2_path, policy_path=write_policy(tmp, dataset_path),
+                )
+
+    def test_frozen_r2_rejects_missing_identity_as_unverifiable(self):
+        for field in ("execution_kind", "requested_model", "source", "request_hash"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                case_row = case("a")
+                dataset_path = Path(tmp) / "cases.json"
+                dataset_path.write_text(json.dumps(dataset([case_row])), encoding="utf-8")
+                r2_path = Path(tmp) / "r2.jsonl"
+                record = native_for_case(case_row)
+                record.pop(field)
+                r2_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(EvaluationError, f"{field}.*unverifiable"):
+                    run_evaluation(
+                        dataset_path, Path(tmp) / "out", strategies=["R2"],
+                        r2_results_path=r2_path, policy_path=write_policy(tmp, dataset_path),
+                    )
+
+    def test_frozen_r2_requires_first_repeat_and_exploratory_remains_tolerant(self):
+        for value in (1, None):
+            with self.subTest(repeat_index=value), tempfile.TemporaryDirectory() as tmp:
+                case_row = case("a")
+                dataset_path = Path(tmp) / "cases.json"
+                dataset_path.write_text(json.dumps(dataset([case_row])), encoding="utf-8")
+                r2_path = Path(tmp) / "r2.jsonl"
+                record = native_for_case(case_row)
+                if value is None:
+                    record.pop("repeat_index")
+                else:
+                    record["repeat_index"] = value
+                r2_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(EvaluationError, "repeat_index"):
+                    run_evaluation(
+                        dataset_path, Path(tmp) / "out-frozen", strategies=["R2"],
+                        r2_results_path=r2_path, policy_path=write_policy(tmp, dataset_path),
+                    )
+                run = run_evaluation(
+                    dataset_path, Path(tmp) / "out-exploratory", strategies=["R2"],
+                    r2_results_path=r2_path,
+                )
+                self.assertEqual(run["evaluation_mode"], "exploratory")
+
+    def test_frozen_r2_rejects_source_and_explicit_requested_model_mismatches(self):
+        for field, value in (("source", "other-router"), ("requested_model", "step-3.7-flash-explicit")):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                case_row = case("a", explicit_model="step-5")
+                dataset_path = Path(tmp) / "cases.json"
+                dataset_path.write_text(json.dumps(dataset([case_row])), encoding="utf-8")
+                r2_path = Path(tmp) / "r2.jsonl"
+                record = native_for_case(case_row, **{field: value})
+                r2_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(EvaluationError, field):
+                    run_evaluation(
+                        dataset_path, Path(tmp) / "out", strategies=["R2"],
+                        r2_results_path=r2_path, policy_path=write_policy(tmp, dataset_path),
+                    )
+
+    def test_frozen_required_inputs_reject_duplicate_records(self):
+        for strategy, input_index in (("R2", 2), ("R3", 1)):
+            with self.subTest(strategy=strategy), tempfile.TemporaryDirectory() as tmp:
+                paths = write_inputs(tmp, [case("a")])
+                path = paths[input_index]
+                original = path.read_text(encoding="utf-8")
+                path.write_text(original + original, encoding="utf-8")
+                kwargs = {"r2_results_path": paths[2]} if strategy == "R2" else {"decisions_path": paths[1]}
+                with self.assertRaisesRegex(EvaluationError, "duplicate_id"):
+                    run_evaluation(
+                        paths[0], Path(tmp) / "out", strategies=[strategy],
+                        policy_path=write_policy(tmp, paths[0]), **kwargs,
+                    )
+
+    def test_frozen_required_inputs_reject_malformed_json_invalid_and_unknown_ids(self):
+        additions = (
+            ("{not-json", "invalid_json"),
+            (json.dumps({"id": ""}), "missing_or_invalid_id"),
+            (json.dumps(decision("unknown")), "unknown_case_id"),
+        )
+        for strategy, input_index in (("R2", 2), ("R3", 1)):
+            for line, reason in additions:
+                with self.subTest(strategy=strategy, reason=reason), tempfile.TemporaryDirectory() as tmp:
+                    paths = write_inputs(tmp, [case("a")])
+                    path = paths[input_index]
+                    path.write_text(path.read_text(encoding="utf-8") + line + "\n", encoding="utf-8")
+                    kwargs = {"r2_results_path": paths[2]} if strategy == "R2" else {"decisions_path": paths[1]}
+                    with self.assertRaisesRegex(EvaluationError, reason):
+                        run_evaluation(
+                            paths[0], Path(tmp) / "out", strategies=[strategy],
+                            policy_path=write_policy(tmp, paths[0]), **kwargs,
+                        )
+
+    def test_frozen_decisions_require_zero_repeat_index(self):
+        for value in (1, -1, "0", None, True):
+            with self.subTest(repeat_index=value), tempfile.TemporaryDirectory() as tmp:
+                paths = write_inputs(tmp, [case("a")])
+                rows = [json.loads(line) for line in paths[1].read_text(encoding="utf-8").splitlines()]
+                rows[0]["repeat_index"] = value
+                paths[1].write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(EvaluationError, "repeat_index"):
+                    run_evaluation(
+                        paths[0], Path(tmp) / "out", strategies=["R3"],
+                        decisions_path=paths[1], policy_path=write_policy(tmp, paths[0]),
+                    )
+
+    def test_legacy_decision_without_repeat_index_is_unverifiable_only_in_frozen_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            rows = [json.loads(line) for line in paths[1].read_text(encoding="utf-8").splitlines()]
+            rows[0].pop("repeat_index")
+            paths[1].write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(EvaluationError, "repeat_index.*unverifiable"):
+                run_evaluation(
+                    paths[0], Path(tmp) / "out-frozen", strategies=["R3"],
+                    decisions_path=paths[1], policy_path=write_policy(tmp, paths[0]),
+                )
+            run = run_evaluation(
+                paths[0], Path(tmp) / "out-exploratory", strategies=["R3"], decisions_path=paths[1],
+            )
+            self.assertEqual(run["evaluation_mode"], "exploratory")
+
+    def test_frozen_independent_strategies_ignore_malformed_irrelevant_inputs(self):
+        for strategy in ("R0", "R1", "R2", "R3"):
+            with self.subTest(strategy=strategy), tempfile.TemporaryDirectory() as tmp:
+                paths = write_inputs(tmp, [case("a")])
+                kwargs = {}
+                if strategy == "R2":
+                    paths[1].write_text("{not-json\n", encoding="utf-8")
+                    kwargs["r2_results_path"] = paths[2]
+                elif strategy == "R3":
+                    paths[2].write_text("{not-json\n", encoding="utf-8")
+                    kwargs["decisions_path"] = paths[1]
+                else:
+                    paths[1].write_text("{not-json\n", encoding="utf-8")
+                    paths[2].write_text("{not-json\n", encoding="utf-8")
+                    kwargs = {"decisions_path": paths[1], "r2_results_path": paths[2]}
+                run = run_evaluation(
+                    paths[0], Path(tmp) / "out", strategies=[strategy],
+                    policy_path=write_policy(tmp, paths[0]), **kwargs,
+                )
+                self.assertEqual(run["failures"], [])
+
+    def test_exploratory_mode_retains_tolerance_for_ambiguous_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            original = paths[1].read_text(encoding="utf-8")
+            rows = [json.loads(line) for line in original.splitlines()]
+            rows[0]["repeat_index"] = 1
+            legacy = dict(rows[0], id="legacy")
+            legacy.pop("repeat_index")
+            paths[1].write_text(
+                json.dumps(rows[0]) + "\n" + original + "{not-json\n" + json.dumps(legacy) + "\n",
+                encoding="utf-8",
+            )
+            run = run_evaluation(
+                paths[0], Path(tmp) / "out", strategies=["R3"], decisions_path=paths[1],
+            )
+            self.assertEqual(run["evaluation_mode"], "exploratory")
+            self.assertEqual(run["policy"]["validation"], "not_requested")
+            reason_prefixes = {failure["reason"].split(":", 1)[0] for failure in run["failures"]}
+            self.assertTrue({"duplicate_id", "invalid_json", "unknown_case_id"} <= reason_prefixes)
+
+    def test_dry_run_and_real_evaluation_reject_the_same_invalid_inputs(self):
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run), tempfile.TemporaryDirectory() as tmp:
+                paths = write_inputs(tmp, [case("a")])
+                rows = [json.loads(line) for line in paths[1].read_text(encoding="utf-8").splitlines()]
+                rows[0]["repeat_index"] = 1
+                paths[1].write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+                output = Path(tmp) / "out"
+                with self.assertRaisesRegex(EvaluationError, "repeat_index"):
+                    run_evaluation(
+                        paths[0], output, strategies=["R3"], decisions_path=paths[1],
+                        policy_path=write_policy(tmp, paths[0]), dry_run=dry_run,
+                    )
+                self.assertFalse(output.exists())
+
     def test_frozen_policy_accepts_served_short_model_id_but_not_other_repository(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths = write_inputs(tmp, [case("a")])

@@ -202,6 +202,7 @@ def infer_one_http(
             "model_sha256": meta.get("model_sha256"),
             "manifest_sha256": meta.get("manifest_sha256"),
             "model_id": meta.get("model_id") or payload.get("model"),
+            "model_id_sources": {"payload": payload.get("model"), "meta": meta.get("model_id")},
             "runtime_meta": meta,
             "prompt_hash": canonical_hash(body),
             "input_view": view,
@@ -212,6 +213,8 @@ def infer_one_http(
             record["status"] = "timeout" if status == 504 else "unavailable"
         elif status != 200:
             record["status"] = "error"
+        if model_id_sources_conflict(record["model_id_sources"]):
+            mark_identity_mismatch(record, ["model_id"])
         return record
     except Exception as exc:
         latency_ms = (time.perf_counter() - started) * 1000.0
@@ -503,6 +506,27 @@ def identity_equal(field: str, observed: Any, expected: Any) -> bool:
     return observed == expected
 
 
+def model_id_sources_conflict(sources: dict[str, Any]) -> bool:
+    payload_model = sources.get("payload")
+    meta_model = sources.get("meta")
+    if payload_model in (None, "") or meta_model in (None, ""):
+        return False
+    return not (
+        identity_equal("model_id", payload_model, meta_model)
+        or identity_equal("model_id", meta_model, payload_model)
+    )
+
+
+def mark_identity_mismatch(record: dict[str, Any], fields: list[str]) -> None:
+    if record.get("status") != "ok":
+        return
+    record["status"] = "identity_mismatch"
+    record["difficulty"] = None
+    record["confidence"] = None
+    record["probabilities"] = None
+    record["error"] = "model identity mismatch: " + ", ".join(sorted(fields))
+
+
 def validate_identity(
     record: dict[str, Any], expected: dict[str, Any], observed: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -512,13 +536,23 @@ def validate_identity(
             field: runtime_meta[field] if field in runtime_meta else record.get(field)
             for field in expected
         }
-    missing_fields = sorted(field for field, value in observed.items() if value is None or value == "")
     conflicts = {
         field: {"expected": expected_value, "observed": observed[field]}
         for field, expected_value in expected.items()
         if expected_value is not None and observed[field] not in (None, "")
         and not identity_equal(field, observed[field], expected_value)
     }
+    model_id_sources = record.get("model_id_sources") or {}
+    if model_id_sources_conflict(model_id_sources):
+        conflicts["model_id"] = {
+            "expected": expected.get("model_id"),
+            "observed": observed.get("model_id"),
+            "sources": model_id_sources,
+        }
+    missing_fields = sorted(
+        field for field, value in observed.items()
+        if (value is None or value == "") and field not in conflicts
+    )
     result = {
         "status": "conflict" if conflicts else "missing" if missing_fields else "matched",
         "missing_fields": missing_fields,
@@ -528,11 +562,7 @@ def validate_identity(
     record["observed_model_identity"] = observed
     record["identity_validation"] = result
     if conflicts and record.get("status") == "ok":
-        record["status"] = "identity_mismatch"
-        record["difficulty"] = None
-        record["confidence"] = None
-        record["probabilities"] = None
-        record["error"] = "model identity mismatch: " + ", ".join(sorted(conflicts))
+        mark_identity_mismatch(record, sorted(conflicts))
     return result
 
 
@@ -611,6 +641,7 @@ def run_direct(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
     expected_model_identity = {"model_id": args.repo_id, "revision": args.revision}
     if args.repo_id == MODEL_ID and args.revision == MODEL_REVISION:
         expected_model_identity["model_sha256"] = EXPECTED_MODEL_SHA256
+        expected_model_identity["manifest_sha256"] = EXPECTED_MANIFEST_SHA256
     warmup_latencies: list[float] = []
     first_inference_ms = None
     for state in WARMUP_STATES[: args.warmup]:
@@ -639,6 +670,7 @@ def run_direct(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
                     "model_id": observed_model_identity.get("model_id"),
                     "revision": observed_model_identity.get("revision"),
                     "model_sha256": observed_model_identity.get("model_sha256"),
+                    "manifest_sha256": observed_model_identity.get("manifest_sha256"),
                     "tokenizer_sha256": manifest.get("files_sha256", {}).get("tokenizer.json"),
                     "preprocess_hash": sha256_file(Path(__file__)),
                     "device": args.device,
