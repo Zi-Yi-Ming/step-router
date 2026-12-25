@@ -5,10 +5,22 @@ import io
 import json
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
 
 from scripts import capture_native_semantic_routing as capture
+
+
+class MockClock:
+    def __init__(self) -> None:
+        self.seconds = Fraction(0)
+
+    def perf_counter(self) -> Fraction:
+        return self.seconds
+
+    def advance_ms(self, milliseconds: float) -> None:
+        self.seconds += Fraction(milliseconds) / 1000
 
 
 class NativeSemanticCaptureTests(unittest.TestCase):
@@ -162,7 +174,7 @@ class NativeSemanticCaptureTests(unittest.TestCase):
             "signal_values": None,
         }
         with patch.object(capture, "read_records", side_effect=[[], [mock_record]]), \
-                patch.object(capture, "post_chat", return_value=(200, headers, b"{}")), \
+                patch.object(capture, "post_chat", return_value=(200, headers, "{}")), \
                 patch.object(capture, "summarize_response", return_value={"model": "mock-step-5"}), \
                 patch.object(capture, "router_replay_events", side_effect=[[], [fallback_event]]):
             record = capture.capture_one(
@@ -177,6 +189,263 @@ class NativeSemanticCaptureTests(unittest.TestCase):
         self.assertEqual(record["failure_stage"], "semantic_signal_validation")
         self.assertTrue(record["fallback_used"])
         self.assertEqual(record["signal_status"], "missing")
+
+    def test_capture_one_explicit_cases_do_not_require_semantic_signal(self):
+        cases = {
+            case["id"]: case
+            for case in capture.load_cases(capture.ROOT / "tests" / "fixtures" / "semantic_routing" / "cases.json", "test")
+        }
+        expected = {
+            "sr-042": ("step-5-explicit", "step5", "step5-static", "mock-step-5"),
+            "sr-054": ("step-5-explicit", "step5", "step5-static", "mock-step-5"),
+            "sr-093": ("step-3.7-flash-explicit", "step37-flash", "flash-static", "mock-flash"),
+            "sr-096": ("step-5-explicit", "step5", "step5-static", "mock-step-5"),
+        }
+        for case_id, (requested_model, selected_model, decision, provider_model) in expected.items():
+            with self.subTest(case_id=case_id):
+                mock_record = {"model": provider_model, "body": {"model": provider_model}}
+                headers = {
+                    "x-vsr-selected-model": selected_model,
+                    "x-vsr-selected-decision": decision,
+                    "x-vsr-response-path": "upstream",
+                }
+                with patch.object(capture, "read_records", side_effect=[[], [mock_record]]), \
+                        patch.object(capture, "post_chat", return_value=(200, headers, "{}")), \
+                        patch.object(capture, "summarize_response", return_value={"model": provider_model}), \
+                        patch.object(capture, "router_replay_events", return_value=[]) as replay_events:
+                    record = capture.capture_one(
+                        8899,
+                        cases[case_id],
+                        Path("mock.jsonl"),
+                        "run-1",
+                        entrypoint="step-router-semantic",
+                        container_name="container",
+                    )
+                self.assertEqual(record["status"], "ok", record["error"])
+                self.assertEqual(record["requested_model"], requested_model)
+                self.assertEqual(record["selected_model"], requested_model.removesuffix("-explicit"))
+                self.assertEqual(record["selected_decision"], decision)
+                self.assertEqual(record["response_path"], "upstream")
+                self.assertEqual(record["signal_status"], "not_applicable")
+                self.assertIs(record["fallback_used"], False)
+                self.assertEqual(record["execution_kind"], "native_rule_with_mock_upstream")
+                replay_events.assert_not_called()
+
+    def test_capture_one_automatic_semantic_case_requires_valid_complete_signal(self):
+        mock_record = {"model": "mock-flash", "body": {"model": "mock-flash"}}
+        headers = {
+            "x-vsr-selected-model": "step37-flash",
+            "x-vsr-selected-decision": "flash-easy",
+            "x-vsr-response-path": "upstream",
+        }
+        event = {
+            "msg": "router_replay_complete",
+            "original_model": "step-router-semantic",
+            "decision": "flash-easy",
+            "selected_model": "step37-flash",
+            "signal_values": {
+                "complexity:difficulty": 0.8,
+                "complexity:difficulty:easy": 0.8,
+                "complexity:difficulty:medium": 0.1,
+                "complexity:difficulty:hard": 0.1,
+            },
+        }
+        with patch.object(capture, "read_records", side_effect=[[], [mock_record]]), \
+                patch.object(capture, "post_chat", return_value=(200, headers, "{}")), \
+                patch.object(capture, "summarize_response", return_value={"model": "mock-flash"}), \
+                patch.object(capture, "router_replay_events", side_effect=[[], [event]]):
+            record = capture.capture_one(
+                8899,
+                {"id": "auto-1", "messages": [{"role": "user", "content": "hello"}], "tools": []},
+                Path("mock.jsonl"),
+                "run-1",
+                entrypoint="step-router-semantic",
+                container_name="container",
+            )
+        self.assertEqual(record["status"], "ok", record["error"])
+        self.assertEqual(record["requested_model"], "step-router-semantic")
+        self.assertEqual(record["signal_status"], "ok")
+        self.assertIs(record["fallback_used"], False)
+        self.assertEqual(record["execution_kind"], "native_model_runtime_with_mock_upstream")
+
+    def test_capture_one_latency_excludes_all_pre_request_work(self):
+        clock = MockClock()
+        mock_record = {"model": "mock-flash", "body": {"model": "mock-flash"}}
+        headers = {
+            "x-vsr-selected-model": "step37-flash",
+            "x-vsr-selected-decision": "flash-easy",
+            "x-vsr-response-path": "upstream",
+        }
+        event = {
+            "msg": "router_replay_complete",
+            "original_model": "step-router-semantic",
+            "decision": "flash-easy",
+            "selected_model": "step37-flash",
+            "signal_values": {
+                "complexity:difficulty:easy": 0.8,
+                "complexity:difficulty:medium": 0.1,
+                "complexity:difficulty:hard": 0.1,
+            },
+        }
+        real_request_body = capture.request_body_for_case
+        real_canonical_hash = capture.canonical_hash
+        hash_calls = 0
+
+        def request_body(*args, **kwargs):
+            clock.advance_ms(30)
+            return real_request_body(*args, **kwargs)
+
+        def canonical_hash(value):
+            nonlocal hash_calls
+            hash_calls += 1
+            if hash_calls == 1:
+                clock.advance_ms(20)
+            return real_canonical_hash(value)
+
+        def read_records(path):
+            if not read_records.called:
+                read_records.called = True
+                clock.advance_ms(5)
+                return []
+            clock.advance_ms(7)
+            return [mock_record]
+
+        read_records.called = False
+        replay_calls = 0
+
+        def replay_events(container_name):
+            nonlocal replay_calls
+            replay_calls += 1
+            clock.advance_ms(80)
+            return [] if replay_calls == 1 else [event]
+
+        def post_chat(port, body):
+            clock.advance_ms(10)
+            return 200, headers, "{}"
+
+        with patch.object(capture.time, "perf_counter", side_effect=clock.perf_counter), \
+                patch.object(capture, "request_body_for_case", side_effect=request_body), \
+                patch.object(capture, "canonical_hash", side_effect=canonical_hash), \
+                patch.object(capture, "read_records", side_effect=read_records), \
+                patch.object(capture, "router_replay_events", side_effect=replay_events), \
+                patch.object(capture, "post_chat", side_effect=post_chat), \
+                patch.object(capture, "summarize_response", return_value={"model": "mock-flash"}):
+            record = capture.capture_one(
+                8899,
+                {"id": "auto-timing", "messages": [{"role": "user", "content": "hello"}], "tools": []},
+                Path("mock.jsonl"),
+                "run-1",
+                entrypoint="step-router-semantic",
+                container_name="container",
+            )
+        self.assertEqual(record["status"], "ok", record["error"])
+        self.assertEqual(record["latency_ms"], 10.0)
+
+    def test_capture_one_post_request_log_failure_keeps_http_latency(self):
+        clock = MockClock()
+        mock_record = {"model": "mock-flash", "body": {"model": "mock-flash"}}
+        headers = {
+            "x-vsr-selected-model": "step37-flash",
+            "x-vsr-selected-decision": "flash-easy",
+            "x-vsr-response-path": "upstream",
+        }
+        replay_calls = 0
+
+        def replay_events(container_name):
+            nonlocal replay_calls
+            replay_calls += 1
+            clock.advance_ms(80)
+            if replay_calls == 1:
+                return []
+            raise RuntimeError("docker log read failed")
+
+        def post_chat(port, body):
+            clock.advance_ms(10)
+            return 200, headers, "{}"
+
+        with patch.object(capture.time, "perf_counter", side_effect=clock.perf_counter), \
+                patch.object(capture, "read_records", side_effect=[[], [mock_record]]), \
+                patch.object(capture, "router_replay_events", side_effect=replay_events), \
+                patch.object(capture, "post_chat", side_effect=post_chat), \
+                patch.object(capture, "summarize_response", return_value={"model": "mock-flash"}):
+            record = capture.capture_one(
+                8899,
+                {"id": "auto-log-failure", "messages": [{"role": "user", "content": "hello"}], "tools": []},
+                Path("mock.jsonl"),
+                "run-1",
+                entrypoint="step-router-semantic",
+                container_name="container",
+            )
+        self.assertEqual(record["status"], "error")
+        self.assertEqual(record["failure_stage"], "routing_or_upstream_validation")
+        self.assertIn("docker log read failed", record["error"])
+        self.assertEqual(record["latency_ms"], 10.0)
+
+    def test_capture_one_timeout_keeps_http_latency(self):
+        clock = MockClock()
+
+        def replay_events(container_name):
+            clock.advance_ms(80)
+            return []
+
+        def post_chat(port, body):
+            clock.advance_ms(10)
+            raise TimeoutError("request timed out")
+
+        with patch.object(capture.time, "perf_counter", side_effect=clock.perf_counter), \
+                patch.object(capture, "read_records", return_value=[]), \
+                patch.object(capture, "router_replay_events", side_effect=replay_events), \
+                patch.object(capture, "post_chat", side_effect=post_chat):
+            record = capture.capture_one(
+                8899,
+                {"id": "auto-timeout", "messages": [{"role": "user", "content": "hello"}], "tools": []},
+                Path("mock.jsonl"),
+                "run-1",
+                entrypoint="step-router-semantic",
+                container_name="container",
+            )
+        self.assertEqual(record["status"], "timeout")
+        self.assertEqual(record["failure_stage"], "routing_or_upstream_validation")
+        self.assertIn("request timed out", record["error"])
+        self.assertEqual(record["latency_ms"], 10.0)
+
+    def test_capture_one_explicit_case_rejects_non_static_decision(self):
+        mock_record = {"model": "mock-flash", "body": {"model": "mock-flash"}}
+        headers = {
+            "x-vsr-selected-model": "step37-flash",
+            "x-vsr-selected-decision": "flash-easy",
+            "x-vsr-response-path": "upstream",
+        }
+        event = {
+            "msg": "router_replay_complete",
+            "original_model": "step-router-semantic",
+            "decision": "flash-easy",
+            "selected_model": "step37-flash",
+            "signal_values": {
+                "complexity:difficulty:easy": 0.8,
+                "complexity:difficulty:medium": 0.1,
+                "complexity:difficulty:hard": 0.1,
+            },
+        }
+        with patch.object(capture, "read_records", side_effect=[[], [mock_record]]), \
+                patch.object(capture, "post_chat", return_value=(200, headers, "{}")), \
+                patch.object(capture, "summarize_response", return_value={"model": "mock-flash"}), \
+                patch.object(capture, "router_replay_events", side_effect=[[], [event]]):
+            record = capture.capture_one(
+                8899,
+                {
+                    "id": "explicit-wrong-decision",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "tools": [],
+                    "explicit_model": "step-5",
+                },
+                Path("mock.jsonl"),
+                "run-1",
+                entrypoint="step-router-semantic",
+                container_name="container",
+            )
+        self.assertEqual(record["status"], "error")
+        self.assertEqual(record["failure_stage"], "routing_or_upstream_validation")
 
     def test_start_capture_router_preserves_experimental_template(self):
         template = Path("experimental.yaml")
@@ -247,7 +516,7 @@ class NativeSemanticCaptureTests(unittest.TestCase):
             "x-vsr-response-path": "upstream",
         }
         with patch.object(capture, "read_records", side_effect=[[], [mock_record]]), \
-                patch.object(capture, "post_chat", return_value=(200, headers, b"{}")), \
+                patch.object(capture, "post_chat", return_value=(200, headers, "{}")), \
                 patch.object(capture, "summarize_response", return_value={"model": "mock-step-5"}):
             record = capture.capture_one(
                 8899,

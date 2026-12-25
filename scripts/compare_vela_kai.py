@@ -371,9 +371,26 @@ def _r2_rows(result: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+def _performance_observation_fields(summary: dict[str, Any]) -> dict[str, Any]:
+    failure_latency = summary.get("failure_latency") or {}
+    return {
+        "success_count": summary.get("success_count"),
+        "failure_count": summary.get("failure_count"),
+        "missing_observation_count": summary.get("missing_observation_count"),
+        "failure_latency_sample_count": failure_latency.get("sample_count"),
+        "failure_latency_task_sample_count": failure_latency.get("task_sample_count"),
+        "failure_latency_family_sample_count": failure_latency.get("family_sample_count"),
+        "failure_latency_mean": failure_latency.get("mean"),
+        "failure_latency_p50": failure_latency.get("p50"),
+        "failure_latency_p95": failure_latency.get("p95"),
+        "failure_latency_p99": failure_latency.get("p99"),
+    }
+
+
 def _paired_performance_row(section: str, name: str, summary: dict[str, Any]) -> dict[str, Any]:
     return {
         "section": section, "model_or_comparison": name,
+        **_performance_observation_fields(summary),
         "paired_observation_count": summary["paired_observation_count"],
         "paired_case_count": summary["paired_case_count"],
         "paired_family_count": summary["paired_family_count"],
@@ -396,6 +413,7 @@ def _performance_rows(result: dict[str, Any]) -> list[dict[str, Any]]:
                 "sample_count": summary.get("sample_count"),
                 "task_sample_count": summary.get("task_sample_count"),
                 "family_sample_count": summary.get("family_sample_count"),
+                **_performance_observation_fields(summary),
                 "mean": summary.get("mean"),
                 "p50": summary.get("p50"),
                 "p95": summary.get("p95"),
@@ -410,6 +428,7 @@ def _performance_rows(result: dict[str, Any]) -> list[dict[str, Any]]:
                 "sample_count": summary.get("sample_count"),
                 "task_sample_count": summary.get("task_sample_count"),
                 "family_sample_count": summary.get("family_sample_count"),
+                **_performance_observation_fields(summary),
                 "mean": summary.get("mean"),
                 "p50": summary.get("p50"),
                 "p95": summary.get("p95"),
@@ -533,7 +552,9 @@ def _analysis(result: dict[str, Any]) -> str:
         "",
         "## Descriptive performance",
         "",
-        "All repeats are observations only and are not independent quality samples. Paired values match case and repeat.",
+        "Latency metrics use successful valid observations only; failures and missing observations are counted separately. "
+        "Failure latency uses observed latency_ms. All repeats are observations only and are not independent quality samples. "
+        "Paired values match case and repeat.",
         "",
         "| Comparison | Paired observations | Mean difference (ms) | p50 (ms) | p95 (ms) |",
         "|---|---:|---:|---:|---:|",
@@ -636,6 +657,9 @@ def write_artifacts(output_dir: Path, result: dict[str, Any]) -> None:
     _write_csv(output_dir / "transitions.csv", transition_fields, _transition_rows(result))
     _write_csv(output_dir / "performance.csv", [
         "section", "model_or_comparison", "sample_count", "task_sample_count", "family_sample_count",
+        "success_count", "failure_count", "missing_observation_count", "failure_latency_sample_count",
+        "failure_latency_task_sample_count", "failure_latency_family_sample_count", "failure_latency_mean",
+        "failure_latency_p50", "failure_latency_p95", "failure_latency_p99",
         "paired_observation_count", "paired_case_count", "paired_family_count", "unit", "mean", "p50",
         "p95", "p99", "difference_definition",
     ], _performance_rows(result))

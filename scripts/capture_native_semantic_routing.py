@@ -27,6 +27,10 @@ EXPLICIT_ALIASES = {
     "step-5": "step-5-explicit",
     "step-3.7-flash": "step-3.7-flash-explicit",
 }
+EXPLICIT_STATIC_ROUTES = {
+    "step-5-explicit": ("step5-static", "step5"),
+    "step-3.7-flash-explicit": ("flash-static", "step37-flash"),
+}
 LOGICAL_TO_PUBLIC = {"step5": "step-5", "step37-flash": "step-3.7-flash"}
 WARMUP_STATES = [
     "Translate this sentence into English: 今天天气很好。",
@@ -274,19 +278,22 @@ def capture_one(
     container_name: str | None = None,
 ) -> dict[str, Any]:
     before = len(read_records(mock_log))
-    started = time.perf_counter()
     body = request_body_for_case(case, entrypoint=entrypoint)
     request_hash = canonical_hash(body)
+    requested_model = body["model"]
+    semantic = requested_model == "step-router-semantic"
     execution_kind = (
         "native_model_runtime_with_mock_upstream"
-        if entrypoint == "step-router-semantic"
+        if semantic
         else "native_rule_with_mock_upstream"
     )
-    semantic = entrypoint == "step-router-semantic"
     before_events = len(router_replay_events(container_name)) if semantic and container_name else None
+    started = time.perf_counter()
     try:
-        status, headers, raw = post_chat(port, body)
-        latency_ms = (time.perf_counter() - started) * 1000.0
+        try:
+            status, headers, raw = post_chat(port, body)
+        finally:
+            latency_ms = (time.perf_counter() - started) * 1000.0
         records = read_records(mock_log)
         if len(records) != before + 1:
             raise ValueError(f"expected one mock request, got {len(records) - before}")
@@ -328,6 +335,15 @@ def capture_one(
                 )
             signal_status = signal["status"]
             fallback_used = signal["fallback_used"]
+        elif requested_model in EXPLICIT_STATIC_ROUTES:
+            expected_decision, expected_selected = EXPLICIT_STATIC_ROUTES[requested_model]
+            if (
+                headers.get("x-vsr-selected-decision") != expected_decision
+                or headers.get("x-vsr-selected-model") != expected_selected
+            ):
+                raise ValueError("explicit router response does not match the requested static model")
+            signal_status = "not_applicable"
+            fallback_used = False
         return result_record(
             case["id"], status="ok", headers=headers, latency_ms=latency_ms, provider_model=mock.get("model"),
             run_id=run_id, requested_model=body["model"], request_hash=request_hash,
@@ -338,7 +354,6 @@ def capture_one(
             signal_status=signal_status, fallback_used=fallback_used,
         )
     except Exception as exc:
-        latency_ms = (time.perf_counter() - started) * 1000.0
         return result_record(
             case["id"], status=error_status(exc), latency_ms=latency_ms, error=f"{type(exc).__name__}: {exc}",
             run_id=run_id, requested_model=body["model"], request_hash=request_hash,

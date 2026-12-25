@@ -8,6 +8,13 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from step_router.semantic_evaluation.provenance import (
+    validate_derived_record,
+    validate_observation_identity,
+)
+
 DATASET_PATH = "tests/fixtures/semantic_routing/cases.json"
 FLASH = "step-3.7-flash"
 STEP = "step-5"
@@ -86,6 +93,11 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _canonical_hash(value: Any) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _verified_bytes(root: Path, relative_path: str, expected_hash: str) -> bytes:
     path = root / relative_path
     try:
@@ -156,35 +168,96 @@ def _policy_binding(root: Path, model: str, expected: dict[str, Any]) -> dict[st
     mapping = policy.get("strategies", {}).get("R3", {}).get("mapping")
     if mapping != {"easy": FLASH, "medium": STEP, "hard": STEP}:
         raise ExportError(f"{model}: policy R3 mapping mismatch")
+    decision = policy.get("decision")
+    if not isinstance(decision, dict):
+        raise ExportError(f"{model}: policy decision binding mismatch")
+    expected_decision = {
+        key: decision[key]
+        for key in ("question_profile", "input_view", "class_order", "confidence_definition")
+        if key in decision
+    }
+    for field in ("question_profile", "input_view"):
+        if not isinstance(expected_decision.get(field), str) or not expected_decision[field].strip():
+            raise ExportError(f"{model}: policy decision {field} mismatch")
+    if expected_decision["input_view"] not in ("current-user", "request-json"):
+        raise ExportError(f"{model}: policy decision input_view is unsupported")
+    question = {
+        "type": "choice",
+        "instructions": decision.get("instructions"),
+        "criteria": decision.get("criteria"),
+    }
+    if not isinstance(question["instructions"], str) or not question["instructions"].strip():
+        raise ExportError(f"{model}: policy decision instructions mismatch")
+    if (not isinstance(question["criteria"], dict)
+            or set(question["criteria"]) != set(DIFFICULTIES)
+            or any(not isinstance(value, str) or not value.strip()
+                   for value in question["criteria"].values())):
+        raise ExportError(f"{model}: policy decision criteria mismatch")
+    prompt_sha256 = decision.get("prompt_sha256")
+    if prompt_sha256 != _canonical_hash({"question": question}):
+        raise ExportError(f"{model}: policy decision prompt_sha256 mismatch")
     return {
         "path": expected["path"],
         "sha256": expected["sha256"],
         "revision": expected["revision"],
         "model": IDENTITIES[model],
+        "decision": expected_decision,
+        "question": question,
         "r3_mapping": mapping,
     }
 
 
-def _validate_standalone_identity(model: str, row: dict[str, Any]) -> None:
+def _expected_prompt_hashes(case: dict[str, Any], policy: dict[str, Any]) -> set[str]:
+    input_view = policy["decision"]["input_view"]
+    if input_view == "request-json":
+        state = {"messages": case.get("messages") or [], "tools": case.get("tools") or []}
+    else:
+        state = next((
+            message.get("content") for message in reversed(case.get("messages") or [])
+            if message.get("role") == "user" and isinstance(message.get("content"), str)
+            and message.get("content")
+        ), None)
+        if state is None:
+            raise ExportError(f"{case.get('id')}: policy current-user input has no user message")
+    question = policy["question"]
+    return {
+        _canonical_hash({
+            "state": state,
+            "questions": {"complexity": question},
+            "options": {"return_meta": True},
+        }),
+        _canonical_hash({"state": state, "questions": {"complexity": question}}),
+    }
+
+
+def _validate_standalone_identity(
+    model: str, row: dict[str, Any], expected_identity: dict[str, Any] | None = None,
+    expected_decision: dict[str, Any] | None = None,
+    expected_prompt_hashes: set[str] | None = None,
+) -> None:
     identity = IDENTITIES[model]
+    expected_identity = identity if expected_identity is None else expected_identity
+    expected = {
+        "model_id": expected_identity["id"],
+        **{key: value for key, value in expected_identity.items() if key != "id"},
+    }
     if model == "kai" and row.get("record_kind") == "derived_verified_record":
-        derived = row.get("derived_verified_identity") or {}
-        normalized = {
-            "id": derived.get("model_id"),
-            "revision": derived.get("revision"),
-            "model_sha256": derived.get("model_sha256"),
-            "manifest_sha256": derived.get("manifest_sha256"),
-        }
-        if normalized != identity:
-            raise ExportError(f"kai: {row.get('id')} derived identity mismatch")
+        try:
+            validate_derived_record(
+                row, expected, expected_case_id=row.get("id"), expected_repeat_index=0,
+                expected_decision=expected_decision,
+                expected_prompt_hashes=expected_prompt_hashes,
+            )
+        except ValueError as exc:
+            raise ExportError(f"kai: {row.get('id')} {exc}") from exc
         return
-    for field in ("model_id", "revision", "model_sha256", "manifest_sha256"):
-        observed = row.get(field)
-        expected = identity["id"] if field == "model_id" else identity[field]
-        if field == "model_id" and isinstance(observed, str) and "/" not in observed:
-            observed = f"vllm-sr/{observed}"
-        if observed != expected:
-            raise ExportError(f"{model}: {row.get('id')} {field} mismatch")
+    try:
+        validate_observation_identity(
+            row, expected, f"{model}: {row.get('id')}", expected_decision=expected_decision,
+            expected_prompt_hashes=expected_prompt_hashes,
+        )
+    except ValueError as exc:
+        raise ExportError(str(exc)) from exc
 
 
 def export_fixture(
@@ -235,7 +308,10 @@ def export_fixture(
         for model in MODELS:
             standalone = indexed[f"{model}_standalone"][case_id]
             native = indexed[f"{model}_native"][case_id]
-            _validate_standalone_identity(model, standalone)
+            _validate_standalone_identity(
+                model, standalone, policies[model]["model"], policies[model]["decision"],
+                _expected_prompt_hashes(case, policies[model]),
+            )
             difficulty = standalone.get("difficulty")
             if difficulty not in DIFFICULTIES:
                 raise ExportError(f"{model}: {case_id} invalid difficulty")

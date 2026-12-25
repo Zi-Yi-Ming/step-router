@@ -21,6 +21,31 @@ IDENTITIES = {
     "vela": {"id": "vllm-sr/Vela-2.0-0.3B", "revision": "a3209a50dc3ebd7e3b7520440d8fba666000f4c4", "model_sha256": "7e786f91413961d76a8b85318f70fea1509124fe33709a8c12d6badf8d2ccda4", "manifest_sha256": None},
     "pico": {"id": "vllm-sr/vela3.1-pico-150m", "revision": "dad77ad7a83c884b3e608a58c13cf25beba00803", "model_sha256": "d3421c0e7d3510bb438179369402a6e1c6ada6bdab7aa217e630e4dee380c268", "manifest_sha256": None},
 }
+QUESTION = {
+    "type": "choice",
+    "instructions": "How difficult is this request to answer well?",
+    "criteria": {
+        "easy": "straightforward retrieval, rewriting or formatting",
+        "medium": "several steps of reasoning or a moderate amount of code or analysis",
+        "hard": "advanced multi-step reasoning or specialized expertise",
+    },
+}
+
+
+def canonical_hash(value) -> str:
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+DECISION = {
+    "question_profile": "upstream-canonical",
+    "instructions": QUESTION["instructions"],
+    "criteria": QUESTION["criteria"],
+    "class_order": ["easy", "medium", "hard"],
+    "input_view": "current-user",
+    "confidence_definition": "choice_margin_normalized",
+    "prompt_sha256": canonical_hash({"question": QUESTION}),
+}
 
 
 def sha256(path: Path) -> str:
@@ -35,6 +60,11 @@ def write_json(path: Path, value) -> None:
 def write_jsonl(path: Path, rows) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n" for row in rows), encoding="utf-8")
+
+
+def quality_digest(value) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def tiny_cases():
@@ -66,6 +96,7 @@ def make_inputs(root: Path):
         write_json(path, {
             "policy_revision": f"tiny-{model}", "dataset": {"version": "tiny-v1"},
             "model": IDENTITIES[model],
+            "decision": DECISION,
             "strategies": {"R3": {"mapping": {"easy": FLASH, "medium": STEP, "hard": STEP}}},
         })
         policies[model] = {"path": path.relative_to(root).as_posix(), "sha256": sha256(path), "revision": f"tiny-{model}"}
@@ -79,16 +110,30 @@ def make_inputs(root: Path):
         path = root / f"results/{model}-standalone.jsonl"
         rows = []
         for case, difficulty in zip(cases, difficulties[model]):
+            state = case["messages"][-1]["content"]
+            prompt_hash = canonical_hash({
+                "state": state,
+                "questions": {"complexity": QUESTION},
+                "options": {"return_meta": True},
+            })
             rows.append({
                 "id": case["id"], "status": "ok", "difficulty": difficulty, "repeat_index": 0,
                 "model_id": IDENTITIES[model]["id"], "revision": IDENTITIES[model]["revision"],
                 "model_sha256": IDENTITIES[model]["model_sha256"],
                 "manifest_sha256": IDENTITIES[model]["manifest_sha256"],
-                "record_kind": "derived_verified_record" if model == "kai" else None,
-                "derived_verified_identity": (
-                    {"model_id": IDENTITIES[model]["id"], **{key: value for key, value in IDENTITIES[model].items() if key != "id"}}
-                    if model == "kai" else None
-                ),
+                "prompt_hash": prompt_hash,
+                "input_view": DECISION["input_view"],
+                "question_profile": DECISION["question_profile"],
+                "class_order": DECISION["class_order"],
+                "confidence_definition": DECISION["confidence_definition"],
+                "confidence": 0.8,
+                "probabilities": {
+                    label: 0.8 if label == difficulty else 0.1
+                    for label in DECISION["class_order"]
+                },
+                "input_tokens": 12,
+                "record_kind": None,
+                "derived_verified_identity": None,
             })
         write_jsonl(path, rows)
         paths[f"{model}_standalone"] = path.relative_to(root).as_posix()
@@ -167,10 +212,31 @@ class ThreeModelRecheckTests(unittest.TestCase):
                 expected_dataset_sha256=sha256(root / "tests/fixtures/semantic_routing/cases.json"),
             )
             self.assertEqual(report["overall"]["metadata"]["case_count"], 4)
+            self.assertFalse(report["overall"]["metadata"]["automatic_only"])
+            self.assertEqual(report["overall"]["metadata"]["excluded_explicit_case_count"], 0)
             self.assertEqual(report["automatic_only"]["metadata"]["case_count"], 3)
+            self.assertTrue(report["automatic_only"]["metadata"]["automatic_only"])
+            self.assertEqual(report["automatic_only"]["metadata"]["excluded_explicit_case_count"], 1)
             self.assertEqual(report["overall"]["strict_unsafe_analysis"]["models"]["vela"]["case_ids"], ["b"])
             self.assertEqual(report["overall"]["error_set_analysis"]["preferred_mismatch"]["totals"]["pico"], 2)
             self.assertEqual(report["performance_status"], "unknown_not_in_fixture")
+
+    def test_checked_in_recheck_metadata_and_quality_bootstrap_stability(self):
+        report = recheck.build_report(
+            ROOT / "tests/fixtures/semantic_routing/cases.json",
+            ROOT / "tests/fixtures/semantic_routing/heldout_three_model_decisions.json",
+            resamples=7,
+        )
+        self.assertEqual(report["automatic_only"]["metadata"]["automatic_only"], True)
+        self.assertEqual(report["automatic_only"]["metadata"]["case_count"], 76)
+        self.assertEqual(report["automatic_only"]["metadata"]["excluded_explicit_case_count"], 4)
+        self.assertEqual(report["overall"]["metadata"]["automatic_only"], False)
+        self.assertEqual(report["overall"]["metadata"]["case_count"], 80)
+        self.assertEqual(report["overall"]["metadata"]["excluded_explicit_case_count"], 0)
+        self.assertEqual(quality_digest(report["overall"]["controls"]), "669f13ad9607ec322a70d35b1132ee31640a302ffd29481a9f036d47fba10550")
+        self.assertEqual(quality_digest(report["overall"]["paired_bootstrap"]), "35c43ef345da31635d6e7ffffdfabb72a93ebd9778b14e05a1a999fe31444f84")
+        self.assertEqual(quality_digest(report["automatic_only"]["controls"]), "870a00f87e12119203d1f07197e84b3b5cb10728bec3163c20ea5ebcbb67eba7")
+        self.assertEqual(quality_digest(report["automatic_only"]["paired_bootstrap"]), "8ccfe011fec665f97ff272865cc444b4513ee16ac12976ec41f7dc59c7a4940a")
 
     def test_export_rejects_hash_missing_duplicate_and_inconsistent_route(self):
         for mutation in ("hash", "missing", "duplicate", "route"):

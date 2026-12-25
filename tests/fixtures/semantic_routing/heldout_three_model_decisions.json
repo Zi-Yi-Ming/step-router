@@ -23,6 +23,16 @@
   },
   "policies": {
     "kai": {
+      "decision": {
+        "class_order": [
+          "easy",
+          "medium",
+          "hard"
+        ],
+        "confidence_definition": "choice_margin_normalized",
+        "input_view": "current-user",
+        "question_profile": "upstream-canonical"
+      },
       "model": {
         "id": "vllm-sr/Decision-2.0-Kai-0.6B",
         "manifest_sha256": "ca7bf2cff1494a5bfc51f4271f52557da0f3ce3b6f0f6e7a2b4118cb4965e92e",
@@ -30,6 +40,15 @@
         "revision": "cd49ea3813fd8ba0928a9a23ef6c9a0f2f0cd764"
       },
       "path": "config/semantic-routing-policy.json",
+      "question": {
+        "criteria": {
+          "easy": "straightforward retrieval, rewriting or formatting",
+          "hard": "advanced multi-step reasoning or specialized expertise",
+          "medium": "several steps of reasoning or a moderate amount of code or analysis"
+        },
+        "instructions": "How difficult is this request to answer well?",
+        "type": "choice"
+      },
       "r3_mapping": {
         "easy": "step-3.7-flash",
         "hard": "step-5",
@@ -39,6 +58,16 @@
       "sha256": "2f5f1518adfc2a9ab2025f896b74dc839525012dfb4f32a8ddb586b437f1162a"
     },
     "pico": {
+      "decision": {
+        "class_order": [
+          "easy",
+          "medium",
+          "hard"
+        ],
+        "confidence_definition": "choice_margin_normalized",
+        "input_view": "current-user",
+        "question_profile": "upstream-canonical"
+      },
       "model": {
         "id": "vllm-sr/vela3.1-pico-150m",
         "manifest_sha256": null,
@@ -46,6 +75,15 @@
         "revision": "dad77ad7a83c884b3e608a58c13cf25beba00803"
       },
       "path": "config/semantic-routing-pico-policy.json",
+      "question": {
+        "criteria": {
+          "easy": "straightforward retrieval, rewriting or formatting",
+          "hard": "advanced multi-step reasoning or specialized expertise",
+          "medium": "several steps of reasoning or a moderate amount of code or analysis"
+        },
+        "instructions": "How difficult is this request to answer well?",
+        "type": "choice"
+      },
       "r3_mapping": {
         "easy": "step-3.7-flash",
         "hard": "step-5",
@@ -55,6 +93,16 @@
       "sha256": "a016bd3eb5cf05c891ecc73a83f2ede4a3e0f7e141ca48641f855d79d4f26e55"
     },
     "vela": {
+      "decision": {
+        "class_order": [
+          "easy",
+          "medium",
+          "hard"
+        ],
+        "confidence_definition": "choice_margin_normalized",
+        "input_view": "current-user",
+        "question_profile": "upstream-canonical"
+      },
       "model": {
         "id": "vllm-sr/Vela-2.0-0.3B",
         "manifest_sha256": null,
@@ -62,6 +110,15 @@
         "revision": "a3209a50dc3ebd7e3b7520440d8fba666000f4c4"
       },
       "path": "config/semantic-routing-vela-policy.json",
+      "question": {
+        "criteria": {
+          "easy": "straightforward retrieval, rewriting or formatting",
+          "hard": "advanced multi-step reasoning or specialized expertise",
+          "medium": "several steps of reasoning or a moderate amount of code or analysis"
+        },
+        "instructions": "How difficult is this request to answer well?",
+        "type": "choice"
+      },
       "r3_mapping": {
         "easy": "step-3.7-flash",
         "hard": "step-5",

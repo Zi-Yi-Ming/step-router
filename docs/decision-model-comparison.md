@@ -12,8 +12,8 @@
 2. **Kai 仍是三模型中路由质量与严格安全性的综合最优者。** 在 76 条 automatic-only 主分析中，Kai 的 preferred accuracy 为 71.05%、acceptable 为 86.84%、严格 `unsafe_downgrade_rate` 为 20%；Vela 分别为 60.53%、77.63%、25%，Pico 分别为 63.16%、84.21%、40%。
 3. **Vela 确实比 Kai 更快、更省模型运行时内存，但没有同时维持 Kai 的路由质量。** Vela model-only forward P50 70.58 ms（Kai 337.53 ms），P95 96.08 ms（Kai 471.78 ms）；模型运行时峰值容器内存 2.74 GB / 2.55 GiB（Kai 4.23 GB / 3.94 GiB）。Vela 的 medium/hard recall 更高，但 easy recall 更低，最终产生更多 over-routing，并多 1 条严格错误降级。
 4. **Pico 是最轻的模型，但不是最快，也不能安全承担自动降级。** Pico 模型运行时峰值容器内存 1.61 GB / 1.50 GiB、冷启动中位数 10.1 s，均为三模型最低；但 forward P50 86.42 ms、P95 143.47 ms，慢于 Vela。Pico 的 hard recall 为 0，严格错误降级 8/20，最适合作为 shadow/高置信度 easy 检测候选，不适合作为唯一自动路由器。
-5. **R2 仍是严格安全和延迟基线，但过度路由严重。** R2 的严格错误降级为 0/20、Native E2E P95 28.89 ms，但 over-routing 为 26/33、preferred accuracy 仅 50%。三个语义模型都显著减少过度路由，同时新增严格错误降级。
-6. **Pareto 前沿包含全部三个语义模型，没有单一模型全面占优。** Kai 占质量/安全优势，Vela 占延迟/内存中间位置，Pico 占资源下限。
+5. **R2 仍是严格安全基线，但过度路由严重。** R2 的严格错误降级为 0/20，但 over-routing 为 26/33、preferred accuracy 仅 50%。历史 Native E2E P95 28.89 ms 仅作为未验证点估计保留，不能作为最终延迟基线。三个语义模型都显著减少过度路由，同时新增严格错误降级。
+6. **Standalone Pareto 前沿包含全部三个语义模型，没有单一模型全面占优。** Kai 占质量/安全优势，Vela 占 forward 延迟/内存中间位置，Pico 占资源下限。Native E2E 前沿的延迟目标来自历史采集器，标记为 `unverified`，仅作暂定分析。
 7. **明确建议：不把 Vela 作为下一阶段唯一首选决策模型，也不替换生产规则。** 保留 Kai 作为质量与安全基线；Vela 作为延迟/内存 challenger 进入安全 Hybrid、校准和真实任务验证；Pico 仅进入 shadow 或资源受限场景。下一阶段应先验证保护规则与真实 Coding Agent 任务质量，再讨论生产采用。
 
 ## 2. 实验性质与边界
@@ -68,6 +68,12 @@ Kai 原始三轮 standalone 记录由本地路径运行时产生，per-request A
 - 原三轮性能记录继续独立用于延迟统计，不用补采运行替代性能数据。
 
 冻结评测器只对带 `derived_verified_record` 标记的记录验证 `derived_verified_identity`，不会把补证字段伪装成原始运行时返回值。
+
+### 3.2 Review 后的补证校验
+
+PR #6 Review 后，evaluator 与 exporter 复用同一套补证校验，并新增 `evidence_version: 2`。新派生记录嵌入 supplemental observation，交叉验证原始记录、补采记录、identity card 与冻结策略；以下输入会被拒绝：supplemental `status=error`、model id 冲突、linkage case 不一致、双方使用相同但错误的 model hash、原始 revision 明确冲突、双方同时缺少 probabilities，以及 evidence identity 与 derived identity 冲突。必要 source hashes 必须存在且为小写 SHA-256；case、repeat、prompt、input view、question profile、预测、confidence、probabilities 与 input tokens 必须一致。
+
+旧版派生记录没有嵌入 supplemental observation，因此只能通过不可变原始记录、完整 linkage、source hashes 与 identity evidence 验证，不能追溯重新证明 supplemental 内容。现有 240 条真实 Kai 派生记录与 80 条 repeat-0 记录均通过该兼容路径；新派生记录使用 version 2 的完整交叉校验。原始观测未被改写。
 
 ## 4. 运行时与环境
 
@@ -429,6 +435,8 @@ Vela 的 hard recall 更高，但最终 strict unsafe 仍高于 Kai，说明三�
 
 ### 12.1 延迟（automatic-only，228 条描述性观测）
 
+> 下表 Native E2E 行为历史观测，采集器源码哈希无法确认，且已知提交版本存在计时污染，因此标记为 `unverified`。Model-only forward 使用 runtime `server_forward_ms`，不受该特定计时问题影响。
+
 | 测量 | n | Mean ms | P50 ms | P95 ms | P99 ms |
 |---|---:|---:|---:|---:|---:|
 | R2 Native E2E | 228 | 9.06 | 4.83 | 28.89 | 31.06 |
@@ -453,11 +461,11 @@ Vela 的 hard recall 更高，但最终 strict unsafe 仍高于 Kai，说明三�
 | Pico − Vela | forward | 228 | +19.69 | +15.65 | +61.48 | +109.74 |
 | Pico − Vela | Native E2E | 228 | +10.48 | +8.07 | +54.51 | +88.83 |
 
-Vela 相对 Kai 的 forward P50 降低约 79.1%，P95 降低约 79.6%；Native E2E P50 降低约 75.7%，P95 降低约 75.5%。Pico 虽然参数量更小，但 forward 与 Native E2E 都慢于 Vela，说明不能从参数量直接推断延迟。
+Vela 相对 Kai 的 forward P50 降低约 79.1%，P95 降低约 79.6%。历史 Native E2E 点估计显示 P50 降低约 75.7%、P95 降低约 75.5%，但该范围为 `unverified`。Pico 虽然参数量更小，但 forward 与历史 Native E2E 点估计都慢于 Vela，说明不能从参数量直接推断延迟。
 
 #### 12.1.1 启动、语义就绪与首次请求
 
-| 模型 | Runtime cold start median ms | Semantic readiness probe median ms | First measured Native request median ms | Warm steady-state P50 / P95 ms | Native cold E2E |
+| 模型 | Runtime cold start median ms | Semantic readiness probe median ms | First measured Native request median ms | Warm steady-state P50 / P95 ms (unverified) | Native cold E2E |
 |---|---:|---:|---:|---:|---|
 | Kai | 21,897.0 | 268.96 | 301.50 | 357.91 / 494.22 | unknown / unmeasured |
 | Vela | 13,127.3 | 70.67 | 82.83 | 87.10 / 121.18 | unknown / unmeasured |
@@ -466,6 +474,8 @@ Vela 相对 Kai 的 forward P50 降低约 79.1%，P95 降低约 79.6%；Native E
 现有 artifacts 没有记录 Router start→semantic ready 的完整 elapsed time，因此标记为 unknown；新 capture 代码会记录该值、probe attempts 和 first measured request。Native 测量发生在 standalone pass 已预热 runtime 之后，不能把 warm steady-state E2E 当作 Native cold E2E。旧 capture 的 readiness probe 与第一次 warmup 使用相同输入，部分 warmup 0 观测到重复信号复用，不能解释为冷模型 forward 延迟；新代码已使用不同探针输入。
 
 #### 12.1.2 Overall 80 与显式入口绕过
+
+> 本表 Native E2E 数字同样为 `unverified` 历史点估计。
 
 | Control | Regime | n | Mean ms | P50 ms | P95 ms | P99 ms |
 |---|---|---:|---:|---:|---:|---:|
@@ -483,6 +493,14 @@ Vela 相对 Kai 的 forward P50 降低约 79.1%，P95 降低约 79.6%；Native E
 | Pico | overall | 240 | 95.64 | 95.62 | 143.33 | 200.64 |
 
 4 条显式入口绕过语义模型，因此 overall-80 是 automatic 与 explicit 的混合 regime，不能与 automatic-only 混用。Model-only overall-80 forward：Kai P50/P95 337.71/465.42 ms，Vela 71.26/96.40 ms，Pico 85.71/143.44 ms。
+
+#### 12.1.3 Review 后的计时语义与历史数据可信范围
+
+Review 发现旧 `capture_one` 在读取请求前 Docker logs 之前启动计时，使日志读取/解析进入 Native E2E；请求构造、哈希与请求后日志验证也可能进入计时区间。修复后 `latency_ms` 只覆盖 `post_chat` 实际请求区间，异常路径保持相同语义。显式入口按最终请求 model 判断，只验证静态 decision、模型身份与响应路径，`signal_status=not_applicable`，不要求 complexity；automatic semantic 仍要求完整概率向量与 argmax/decision 一致，并保留 timeout/fallback 拒绝逻辑。
+
+历史性能采集器无法确认：16 个 `capture.json` 都记录 `git_sha=4f8ef48...`，其中 14 个 `capture_script_sha256=b6a0c1ef...`，2 个 Development Vela 为 `05866641...`；这两个哈希都不匹配任何已提交采集器。已提交的 `4f8ef48` 与 `cc2ac2a` 版本都存在计时污染，因此**历史 Native E2E 绝对延迟、R2 Native E2E 延迟、Native 配对差值与 Native E2E Pareto 延迟目标标记为 `unverified`**，不得据此做最终延迟选型。本轮按约束未重跑 benchmark。
+
+不受该计时问题影响的范围：quality、bootstrap、路由迁移、模型运行时内存、冷启动、CPU 与文件体积；standalone model-only forward 使用 runtime 返回的 `server_forward_ms`，不依赖 `capture_one` 客户端计时。历史 228 条 automatic-only 性能观测均为成功且有效（failure=0，missing=0），因此 P2-1 的成功/失败分离修复不改变既有性能点估计。
 
 ### 12.2 冷启动、模型运行时内存、CPU 与文件体积
 
@@ -517,18 +535,20 @@ Vela 相对 Kai：模型运行时峰值容器内存降低约 35.2%，冷启动�
 
 ### 13.2 Native E2E
 
+> 由于历史 Native E2E 计时来源为 `unverified`，本前沿仅为暂定分析，不能替代修复后采集器的重新测量。
+
 | Control | Preferred accuracy | Strict unsafe downgrade | P95 E2E ms | Model-runtime peak container memory bytes | Frontier |
 |---|---:|---:|---:|---:|---|
 | Kai | 71.05% | 20% | 494.22 | 4,227,194,880 | yes |
 | Vela | 60.53% | 25% | 121.18 | 2,740,523,008 | yes |
 | Pico | 63.16% | 40% | 143.38 | 1,611,022,336 | yes |
 
-没有任何语义模型同时占据质量、安全、延迟和模型运行时内存四个目标。Native E2E 前沿使用的是 model-runtime-only 容器内存，不是 Router+runtime 总内存。R2 没有模型内存/forward 目标，未纳入该前沿；但 R2 在严格安全与 E2E 延迟上仍是最好的点估计，代价是最高 over-routing。
+没有任何语义模型同时占据质量、安全、延迟和模型运行时内存四个目标。Native E2E 前沿使用的是 model-runtime-only 容器内存，不是 Router+runtime 总内存；其延迟目标为 `unverified`。R2 没有模型内存/forward 目标，未纳入该前沿；历史 E2E 延迟点估计同样不能作为已验证结论。
 
 ## 14. 研究问题逐项回答
 
 1. **Vela 是否确实比 Kai 更快、更省内存？Pico 呢？**
-   是。Vela 的 forward/Native E2E、冷启动、模型运行时峰值容器内存、CPU 和文件体积都优于 Kai。Pico 比 Vela 更小、更省模型运行时内存、冷启动更快，但推理延迟略慢于 Vela。
+   是。Vela 的 standalone forward、冷启动、模型运行时峰值容器内存、CPU 和文件体积都优于 Kai；历史 Native E2E 点估计也更好，但范围为 `unverified`。Pico 比 Vela 更小、更省模型运行时内存、冷启动更快，但 standalone forward 与历史 Native E2E 点估计都略慢于 Vela。
 
 2. **Vela 是否减少了 Kai 的严格错误降级？Pico 呢？**
    没有。Vela 为 5/20，Kai 为 4/20；Pico 为 8/20。Kai−Vela 的差值 CI 包含 0，因此 Vela 的点估计更差，但不能声称统计上确定恶化；Kai−Pico 的差值 CI 不跨 0，Pico−Vela 的差值 CI 触及 0，不能描述为统计上确定恶化。
@@ -557,7 +577,7 @@ Vela 相对 Kai：模型运行时峰值容器内存降低约 35.2%，冷启动�
 
 - 三个模型均以固定 revision 真实运行，原生文件哈希匹配，未加载默认 `vela3-fast`。
 - 主分析 76 条中，Kai 的 preferred/acceptable/strict unsafe 点估计均为语义模型最好；Pico 的 over-routing 最少但 strict unsafe 最多。
-- Vela 相对 Kai 的延迟、内存、冷启动和 CPU 均有大幅改善；Pico 相对 Vela 资源更小但略慢。
+- Vela 相对 Kai 的 standalone forward、内存、冷启动和 CPU 均有大幅改善；历史 Native E2E 点估计为 `unverified`。Pico 相对 Vela 资源更小，但 standalone forward 略慢。
 - 三模型 standalone 与 Native 在 automatic-only 上最终路由完全一致。
 
 ### 统计不确定性
@@ -703,6 +723,7 @@ python -m unittest discover -s tests -v
 - 仅测试 CPU FP32、8 threads、单并发；未测试 GPU、NPU、INT8、ONNX 或高并发吞吐。
 - Native 未记录逐例难度、概率、prompt/retained-view hash，不能证明 standalone/Native 分类或预处理完全等价。
 - 性能只有 3 次技术重复，且受 Windows/Docker/WSL 宿主噪声影响；P99 尤其应谨慎解释。
+- 历史 Native E2E 采集器哈希无法与已提交源码对应，且已知提交版本存在计时污染；Native E2E 延迟与 Native Pareto 延迟目标为 `unverified`， standalone forward 不受此特定问题影响。
 - Native E2E 是 standalone pass 预热后的 warm steady-state；Native cold E2E 和 Router start→semantic ready elapsed time 在现有 artifacts 中为 unknown。
 - `peak_container_memory_bytes` 是模型运行时 cgroup 峰值内存，不是进程 working set，也不包含 Router 容器；CPU 是合并 pass 的 runtime-container 平均值。
 - R2 的 0/20 严格错误是零观测，不代表真实错误率为 0；family-bootstrap 的退化区间和独立 Bernoulli Wilson 参考均应谨慎解释。
@@ -736,6 +757,7 @@ python -m unittest discover -s tests -v
 - `tests/test_semantic_provenance.py`
 - `tests/test_derive_verified_kai_records.py`
 - `tests/test_three_model_recheck.py`
+- `tests/test_export_three_model_decisions.py`
 - `tests/fixtures/semantic_routing/heldout_three_model_decisions.json`
 - `docs/decision-model-comparison.md`
 
@@ -746,7 +768,9 @@ python -m unittest discover -s tests -v
 - `python results/phase-4c-2/validate_runs.py`：`status=ok`，12 组运行（9 模型 + 3 R2）完整；
 - 三个模型 frozen quality evaluation：全部通过；
 - 三模型 automatic-only 与 overall comparison：均成功生成；
-- `python -m unittest discover -s tests -v`：**416 tests，OK**；
+- `python -m unittest discover -s tests -v`：**450 tests，OK**；
+- 三模型 5000 次 family-bootstrap offline recheck：overall 80/76、automatic-only 76/4 元数据正确，质量与 bootstrap 结果保持不变；
+- 历史 240 条 Kai 派生记录与 80 条 repeat-0 记录通过补证兼容校验；真实三模型源可离线导出 80 条脱敏预测。
 - 交付提交不包含内部 Review 文档、临时脚本/日志或 `nul`；这些工作区文件保留。
 
 ## 19. 最终选型建议

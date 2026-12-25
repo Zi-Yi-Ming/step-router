@@ -16,7 +16,7 @@ DEFAULT_RESAMPLES = 5000
 DEFAULT_SEED = 20261225
 DEFAULT_CASE_COUNT = 80
 EXPECTED_DATASET_SHA256 = "e8fb09100fe02f4b40266e1a0b8e6c520b361be44e15702ee96ce304379a87d7"
-EXPECTED_FIXTURE_SHA256 = "50844d9ce17e61aee6eb082aaf4da2a2286f0b1a4afb3eb4ec5c9661af7251f9"
+EXPECTED_FIXTURE_SHA256 = "bdd3ad35d91a1b23e957afb876d18eccebd7a29465a8e68bc6bf03c7ea5afc9c"
 EXPECTED_SOURCE_HASHES = {
     "r2": "34cbac7ed3f7086d097e21927a35d86cdee0e9329b3aadac5f6c00eb0abb2140",
     "kai_standalone": "c5d71859835167afb23e26b7dff4992a18a8e1d6ae2a3cad148243a9a03fcad6",
@@ -270,17 +270,16 @@ def build_report(
     _validate_policies(root, fixture, expected_policies)
     _validate_sources(fixture, expected_source_hashes)
     records = _validate_records(fixture, cases)
-    automatic_cases = [case for case in cases if case.get("explicit_model") is None]
 
-    def run(selected_cases):
-        inputs = _comparison_inputs(selected_cases, records)
-        selected_dataset = {**dataset, "cases": selected_cases}
+    def run(*, automatic_only):
+        inputs = _comparison_inputs(cases, records)
+        selected_dataset = {**dataset, "cases": cases}
         result = build_comparison(
             selected_dataset,
             inputs["r2"], inputs["kai_standalone"], inputs["vela_standalone"],
             inputs["kai_native"], inputs["vela_native"],
             pico_decisions=inputs["pico_standalone"], pico_native_results=inputs["pico_native"],
-            split="test", automatic_only=False, resamples=resamples, seed=seed,
+            split="test", automatic_only=automatic_only, resamples=resamples, seed=seed,
         )
         return _quality_view(result)
 
@@ -298,7 +297,7 @@ def build_report(
             "repeat_handling": fixture["repeat_handling"],
             "boundary": "Offline quality recheck only; no model, Docker, network, performance, or real backend calls.",
         },
-        "overall": run(cases),
-        "automatic_only": run(automatic_cases),
+        "overall": run(automatic_only=False),
+        "automatic_only": run(automatic_only=True),
         "performance_status": "unknown_not_in_fixture",
     }

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from step_router.semantic_evaluation.evaluator import run_evaluation
+from step_router.semantic_evaluation.evaluator import EvaluationError, run_evaluation
 from step_router.semantic_evaluation.provenance import (
     DERIVED_RECORD_KIND,
     derive_verified_record,
@@ -20,6 +20,22 @@ IDENTITY = {
     "model_sha256": "bb806f31a14d4532a1b5e00984442128f47f46cbbc68e57e7623327c81cfb983",
     "manifest_sha256": "ca7bf2cff1494a5bfc51f4271f52557da0f3ce3b6f0f6e7a2b4118cb4965e92e",
 }
+MATCH_FIELDS = (
+    "model_sha256", "prompt_hash", "input_view", "question_profile",
+    "difficulty", "confidence", "probabilities", "input_tokens",
+)
+
+
+def linkage(**overrides):
+    value = {
+        "case_id": "case-1",
+        "repeat_index": 0,
+        "supplemental_quality_case_id": "case-1",
+        "supplemental_quality_repeat_index": 0,
+        "matched_fields": list(MATCH_FIELDS),
+    }
+    value.update(overrides)
+    return value
 
 
 def original_record():
@@ -40,6 +56,7 @@ def original_record():
         "prompt_hash": "a" * 64,
         "input_view": "current-user",
         "question_profile": "upstream-canonical",
+        "input_tokens": 12,
         "class_order": ["easy", "medium", "hard"],
         "confidence_definition": "choice_margin_normalized",
         "latency_ms": 10.0,
@@ -47,22 +64,84 @@ def original_record():
     }
 
 
+def supplemental_record(original=None):
+    row = copy.deepcopy(original_record() if original is None else original)
+    row.update({"revision": IDENTITY["revision"], "manifest_sha256": IDENTITY["manifest_sha256"]})
+    return row
+
+
+def derived_record(original=None, linkage_value=None):
+    original = original_record() if original is None else original
+    return derive_verified_record(
+        original, IDENTITY, IDENTITY,
+        linkage=linkage() if linkage_value is None else linkage_value,
+        source_hashes={"raw": "b" * 64, "identity_card": "c" * 64, "supplemental": "d" * 64},
+        supplemental_observation=supplemental_record(original),
+    )
+
+
 class ProvenanceTests(unittest.TestCase):
+    def test_identity_validation_distinguishes_missing_fields_from_conflicts(self):
+        missing = dict(IDENTITY)
+        missing.pop("revision")
+        with self.assertRaisesRegex(ValueError, "missing_fields=.*revision"):
+            derive_verified_record(original_record(), missing, IDENTITY)
+        with self.assertRaisesRegex(ValueError, "conflicts=.*revision"):
+            derive_verified_record(
+                original_record(), {**IDENTITY, "revision": "other-revision"}, IDENTITY,
+            )
+
+    def test_version_two_evidence_requires_supplemental_observation(self):
+        derived = derived_record()
+        derived["supplemental_identity_evidence"].pop("supplemental_observation")
+        with self.assertRaisesRegex(ValueError, "supplemental observation"):
+            validate_derived_record(derived, IDENTITY)
+
+    def test_rejects_required_linkage_fields_missing_from_evidence(self):
+        derived = derived_record()
+        derived["supplemental_identity_evidence"]["linkage"] = {}
+        with self.assertRaisesRegex(ValueError, "linkage"):
+            validate_derived_record(derived, IDENTITY)
+
+    def test_rejects_missing_or_malformed_required_source_hashes(self):
+        for hashes in (
+            {"raw": "b" * 64, "identity_card": "c" * 64},
+            {"raw": "b" * 64, "identity_card": "not-a-sha256", "supplemental": "d" * 64},
+            {"raw": "b" * 64, "identity_card": "C" * 64, "supplemental": "d" * 64},
+        ):
+            with self.subTest(hashes=hashes):
+                with self.assertRaisesRegex(ValueError, "source_hashes"):
+                    derive_verified_record(original_record(), IDENTITY, IDENTITY, source_hashes=hashes)
+
+    def test_legacy_derived_kai_record_without_embedded_supplement_remains_valid(self):
+        legacy = derived_record()
+        evidence = legacy["supplemental_identity_evidence"]
+        evidence.pop("evidence_version")
+        evidence.pop("supplemental_observation")
+        self.assertEqual(validate_derived_record(legacy, IDENTITY)["status"], "matched")
+
+    def test_rejects_linkage_case_id_disagreeing_with_original_record(self):
+        derived = derived_record()
+        derived["supplemental_identity_evidence"]["linkage"]["case_id"] = "other-case"
+        with self.assertRaisesRegex(ValueError, "case_id"):
+            validate_derived_record(derived, IDENTITY)
+
+    def test_rejects_identity_card_revision_conflicting_with_derived_identity(self):
+        derived = derived_record()
+        derived["supplemental_identity_evidence"]["identity"]["revision"] = "other-revision"
+        with self.assertRaisesRegex(ValueError, "revision"):
+            validate_derived_record(derived, IDENTITY)
+
     def test_derived_record_preserves_original_runtime_fields_and_marks_sources(self):
         original = original_record()
-        derived = derive_verified_record(
-            original,
-            IDENTITY,
-            IDENTITY,
-            linkage={"case_id": "case-1", "repeat_index": 0, "matched_fields": ["difficulty", "prompt_hash"]},
-            source_hashes={"original": "b" * 64, "identity_card": "c" * 64},
-        )
+        derived = derived_record(original)
         self.assertEqual(derived["record_kind"], DERIVED_RECORD_KIND)
         self.assertEqual(derived["original_runtime_observation"], original)
         for field in ("revision", "manifest_sha256", "runtime_meta", "observed_model_identity", "identity_validation"):
             self.assertEqual(derived[field], original[field])
         self.assertEqual(derived["supplemental_identity_evidence"]["identity"], IDENTITY)
         self.assertEqual(derived["supplemental_identity_evidence"]["source_hashes"]["identity_card"], "c" * 64)
+        self.assertEqual(derived["supplemental_identity_evidence"]["supplemental_observation"], supplemental_record(original))
         self.assertEqual(derived["derived_verified_identity"], IDENTITY)
         self.assertEqual(derived["derived_identity_validation"]["status"], "matched")
         self.assertEqual(validate_derived_record(derived, IDENTITY)["status"], "matched")
@@ -71,10 +150,30 @@ class ProvenanceTests(unittest.TestCase):
         original = original_record()
         with self.assertRaisesRegex(ValueError, "identity"):
             derive_verified_record(original, {**IDENTITY, "revision": "wrong"}, IDENTITY)
-        derived = derive_verified_record(original, IDENTITY, IDENTITY, source_hashes={"original": "b" * 64})
+        derived = derived_record(original)
         derived.pop("supplemental_identity_evidence")
         with self.assertRaisesRegex(ValueError, "supplemental"):
             validate_derived_record(derived, IDENTITY)
+
+    def test_derived_validation_requires_complete_linkage_and_valid_source_hashes(self):
+        valid_linkage = linkage()
+        hashes = {"raw": "b" * 64, "identity_card": "c" * 64, "supplemental": "d" * 64}
+        for field in valid_linkage:
+            with self.subTest(missing_linkage=field):
+                derived = derived_record()
+                derived["supplemental_identity_evidence"]["linkage"].pop(field)
+                with self.assertRaisesRegex(ValueError, field):
+                    validate_derived_record(derived, IDENTITY)
+        for field in hashes:
+            for value in (None, "not-a-sha256", "A" * 64):
+                with self.subTest(source_hash=field, value=value):
+                    derived = derived_record()
+                    if value is None:
+                        derived["supplemental_identity_evidence"]["source_hashes"].pop(field)
+                    else:
+                        derived["supplemental_identity_evidence"]["source_hashes"][field] = value
+                    with self.assertRaisesRegex(ValueError, field):
+                        validate_derived_record(derived, IDENTITY)
 
     def test_unmarked_record_cannot_use_derived_identity(self):
         record = original_record()
@@ -135,13 +234,54 @@ class FrozenDerivedIdentityTests(unittest.TestCase):
         return path
 
     def test_frozen_evaluator_accepts_marked_derivative_without_rewriting_original(self):
-        derived = derive_verified_record(self.record, IDENTITY, IDENTITY, source_hashes={"original": "b" * 64})
+        derived = derived_record(self.record)
         result = run_evaluation(
             self.dataset, self.root / "out", strategies=["R3"], decisions_path=self.write_decisions(derived),
             policy_path=self.policy, dry_run=True,
         )
         self.assertEqual(result["policy"]["validation"], "verified")
         self.assertEqual(result["status_counts"]["R3"]["ok"], 1)
+
+    def test_frozen_evaluator_rejects_malformed_supplemental_evidence(self):
+        def make_derived():
+            return derived_record(self.record)
+
+        def wrong_model_hash(derived):
+            for observation in (
+                derived, derived["original_runtime_observation"],
+                derived["supplemental_identity_evidence"]["supplemental_observation"],
+            ):
+                observation["model_sha256"] = "0" * 64
+
+        def wrong_original_revision(derived):
+            derived["revision"] = "other-revision"
+            derived["original_runtime_observation"]["revision"] = "other-revision"
+
+        def missing_probabilities(derived):
+            for observation in (
+                derived, derived["original_runtime_observation"],
+                derived["supplemental_identity_evidence"]["supplemental_observation"],
+            ):
+                observation.pop("probabilities")
+
+        mutations = (
+            ("status", lambda row: row["supplemental_identity_evidence"]["supplemental_observation"].update(status="error")),
+            ("model_id", lambda row: row["supplemental_identity_evidence"]["supplemental_observation"].update(model_id="other/model")),
+            ("case_id", lambda row: row["supplemental_identity_evidence"]["linkage"].update(case_id="other-case")),
+            ("model_sha256", wrong_model_hash),
+            ("revision", wrong_original_revision),
+            ("probabilities", missing_probabilities),
+            ("revision", lambda row: row["supplemental_identity_evidence"]["identity"].update(revision="other-revision")),
+        )
+        for field, mutate in mutations:
+            with self.subTest(field=field):
+                derived = make_derived()
+                mutate(derived)
+                with self.assertRaisesRegex(EvaluationError, field):
+                    run_evaluation(
+                        self.dataset, self.root / "out", strategies=["R3"],
+                        decisions_path=self.write_decisions(derived), policy_path=self.policy, dry_run=True,
+                    )
 
     def test_frozen_evaluator_rejects_unmarked_missing_revision(self):
         with self.assertRaisesRegex(ValueError, "revision"):

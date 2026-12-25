@@ -461,12 +461,12 @@ def _r2_complementarity(cases, by_case, models):
     return {"strict_unsafe": strict, "over_routing_correction": over_correction}
 
 
+def _latency_value(value: Any) -> float | None:
+    return float(value) if is_number(value) and float(value) >= 0 else None
+
+
 def _forward_latency(record: dict[str, Any]) -> float | None:
-    forward = record.get("server_forward_ms")
-    if is_number(forward) and float(forward) >= 0:
-        return float(forward)
-    latency = record.get("latency_ms")
-    return float(latency) if is_number(latency) and float(latency) >= 0 else None
+    return _latency_value(record.get("server_forward_ms"))
 
 
 def _all_predictions(
@@ -477,10 +477,38 @@ def _all_predictions(
     predictions = []
     for (case_id, _), record in sorted(indexed.items()):
         prediction = builder(case_by_id[case_id], record)
+        prediction["client_latency_ms"] = _latency_value(record.get("latency_ms"))
         if control.endswith("_standalone"):
             prediction["latency_ms"] = _forward_latency(record)
         predictions.append(prediction)
     return predictions
+
+
+def _latency_summary(
+    predictions: list[dict[str, Any]], *, missing_record_count: int = 0,
+) -> dict[str, Any]:
+    successful = []
+    failed = []
+    missing = []
+    for row in predictions:
+        if row["status"] != "ok":
+            failed.append(row)
+        elif _latency_value(row.get("latency_ms")) is None:
+            missing.append(row)
+        else:
+            successful.append(row)
+    failure_rows = [
+        {**row, "latency_ms": row.get("client_latency_ms")}
+        for row in failed
+    ]
+    summary = _latency_metrics(successful)
+    summary.update({
+        "success_count": len(successful),
+        "failure_count": len(failed),
+        "missing_observation_count": len(missing) + missing_record_count,
+        "failure_latency": _latency_metrics(failure_rows),
+    })
+    return summary
 
 
 def _paired_latency(
@@ -494,24 +522,42 @@ def _paired_latency(
 ) -> dict[str, Any]:
     case_by_id = {case["id"]: case for case in cases}
 
+    def prediction(record: dict[str, Any], field: str) -> dict[str, Any]:
+        case = case_by_id[record["id"]]
+        return _standalone_prediction(case, record) if field == "forward" else _native_prediction(case, record)
+
     def value(record: dict[str, Any], field: str) -> float | None:
         if field == "forward":
             return _forward_latency(record)
-        observed = record.get("latency_ms")
-        return float(observed) if is_number(observed) and float(observed) >= 0 else None
+        return _latency_value(record.get("latency_ms"))
 
     differences = []
     paired_ids = []
-    for key in sorted(set(left) & set(right)):
+    success_count = 0
+    failure_count = 0
+    missing_count = 0
+    for key in sorted(set(left) | set(right)):
+        if key not in left or key not in right:
+            missing_count += 1
+            continue
+        if (prediction(left[key], left_field)["status"] != "ok"
+                or prediction(right[key], right_field)["status"] != "ok"):
+            failure_count += 1
+            continue
         left_value = value(left[key], left_field)
         right_value = value(right[key], right_field)
         if left_value is None or right_value is None:
+            missing_count += 1
             continue
+        success_count += 1
         case_id, _ = key
         differences.append({"case": case_by_id[case_id], "latency_ms": left_value - right_value})
         paired_ids.append(case_id)
     summary = _latency_metrics(differences)
     summary.update({
+        "success_count": success_count,
+        "failure_count": failure_count,
+        "missing_observation_count": missing_count,
         "paired_observation_count": len(differences),
         "paired_case_count": len(set(paired_ids)),
         "paired_family_count": len({case_by_id[case_id]["family_id"] for case_id in paired_ids}),
@@ -526,14 +572,27 @@ def _performance(
     indexed: dict[str, dict[tuple[str, int], dict[str, Any]]],
     models: tuple[str, ...],
 ) -> dict[str, Any]:
+    standalone_controls = [f"{model}_standalone" for model in models]
+    native_controls = ["r2_native_rules", *[f"{model}_native_semantic_router" for model in models]]
+    expected_standalone = set().union(*(set(indexed[control]) for control in standalone_controls))
+    expected_native = set().union(*(set(indexed[control]) for control in native_controls))
     standalone = {
-        model: _latency_metrics(_all_predictions(cases, indexed[f"{model}_standalone"], f"{model}_standalone"))
+        model: _latency_summary(
+            _all_predictions(cases, indexed[f"{model}_standalone"], f"{model}_standalone"),
+            missing_record_count=len(expected_standalone - set(indexed[f"{model}_standalone"])),
+        )
         for model in models
     }
     native = {
-        "r2": _latency_metrics(_all_predictions(cases, indexed["r2_native_rules"], "r2_native_rules")),
+        "r2": _latency_summary(
+            _all_predictions(cases, indexed["r2_native_rules"], "r2_native_rules"),
+            missing_record_count=len(expected_native - set(indexed["r2_native_rules"])),
+        ),
         **{
-            model: _latency_metrics(_all_predictions(cases, indexed[f"{model}_native_semantic_router"], f"{model}_native_semantic_router"))
+            model: _latency_summary(
+                _all_predictions(cases, indexed[f"{model}_native_semantic_router"], f"{model}_native_semantic_router"),
+                missing_record_count=len(expected_native - set(indexed[f"{model}_native_semantic_router"])),
+            )
             for model in models
         },
     }
@@ -545,14 +604,17 @@ def _performance(
             "overall": cases,
         }
         by_entry[model] = {
-            regime: _latency_metrics(_all_predictions(
+            regime: _latency_summary(_all_predictions(
                 regime_cases,
                 {key: row for key, row in indexed[control].items() if key[0] in {case["id"] for case in regime_cases}},
                 control,
-            ))
+            ), missing_record_count=len({
+                key for key in expected_native
+                if key[0] in {case["id"] for case in regime_cases}
+            } - set(indexed[control])))
             for regime, regime_cases in regimes.items()
         }
-    standalone["latency_field"] = "server_forward_ms when numeric, otherwise latency_ms"
+    standalone["latency_field"] = "server_forward_ms only; missing values are never imputed from latency_ms"
     paired_differences = {}
     for left, right in combinations(models, 2):
         paired_differences[f"paired_{right}_minus_{left}"] = {
@@ -580,7 +642,7 @@ def _performance(
             for model in models
         },
         **paired_differences,
-        "repeat_handling": "All supplied repeats are descriptive performance observations, never quality samples.",
+        "repeat_handling": "Latency metrics use successful valid observations only; all supplied repeats are descriptive performance observations, never quality samples.",
     }
 
 

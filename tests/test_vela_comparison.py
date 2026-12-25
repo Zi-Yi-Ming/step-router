@@ -58,6 +58,7 @@ def decision(case_id, difficulty, latency_ms=10.0, repeat_index=0, **overrides):
         "difficulty": difficulty,
         "confidence": 0.9,
         "latency_ms": latency_ms,
+        "server_forward_ms": latency_ms,
         "repeat_index": repeat_index,
     }
     row.update(overrides)
@@ -236,6 +237,95 @@ class VelaComparisonTests(unittest.TestCase):
         self.assertEqual(performance["paired_vela_minus_kai"]["native_e2e"]["paired_observation_count"], 10)
         self.assertEqual(result["controls"]["kai_standalone"]["quality_case_count"], 5)
         self.assertEqual(result["controls"]["kai_standalone"]["model_routing"]["preferred_agreement"]["denominator"], 5)
+
+    def test_performance_separates_success_failure_and_missing_observations(self):
+        source, r2, kai, vela, kai_native, vela_native = sample_inputs()
+        baseline = build_comparison(source, r2, kai, vela, kai_native, vela_native, resamples=5, seed=17)
+        kai.extend([
+            decision("a", "easy", 10, repeat_index=1, server_forward_ms=10),
+            decision("b", "hard", 5000, repeat_index=1, status="timeout", confidence=None, server_forward_ms=None),
+            decision("c", "medium", 30, repeat_index=1, server_forward_ms=None),
+        ])
+        kai_native.extend([
+            native("a", FLASH, 10, repeat_index=1),
+            native("b", STEP, 5000, repeat_index=1, status="timeout"),
+            native("c", STEP, None, repeat_index=1),
+        ])
+        result = build_comparison(source, r2, kai, vela, kai_native, vela_native, resamples=5, seed=17)
+        forward = result["performance"]["model_only_forward"]["kai"]
+        self.assertEqual(forward["success_count"], 6)
+        self.assertEqual(forward["failure_count"], 1)
+        self.assertEqual(forward["missing_observation_count"], 1)
+        self.assertAlmostEqual(forward["mean"], 160 / 6)
+        self.assertEqual(forward["p95"], 47.5)
+        self.assertEqual(forward["failure_latency"]["sample_count"], 1)
+        self.assertEqual(forward["failure_latency"]["mean"], 5000.0)
+        native_e2e = result["performance"]["native_e2e"]["kai"]
+        self.assertEqual(native_e2e["success_count"], 6)
+        self.assertEqual(native_e2e["failure_count"], 1)
+        self.assertEqual(native_e2e["missing_observation_count"], 1)
+        self.assertAlmostEqual(native_e2e["mean"], 35 / 6)
+        self.assertEqual(native_e2e["failure_latency"]["mean"], 5000.0)
+        self.assertEqual(result["controls"], baseline["controls"])
+        self.assertEqual(result["paired_bootstrap"], baseline["paired_bootstrap"])
+
+    def test_missing_repeat_records_are_counted_separately(self):
+        source, r2, kai, vela, kai_native, vela_native = sample_inputs()
+        kai.append(decision("a", "easy", 10, repeat_index=1))
+        kai_native.append(native("a", FLASH, 10, repeat_index=1))
+        result = build_comparison(source, r2, kai, vela, kai_native, vela_native, resamples=5, seed=17)
+        self.assertEqual(result["performance"]["model_only_forward"]["kai"]["missing_observation_count"], 0)
+        self.assertEqual(result["performance"]["model_only_forward"]["vela"]["missing_observation_count"], 1)
+        self.assertEqual(result["performance"]["native_e2e"]["kai"]["missing_observation_count"], 0)
+        self.assertEqual(result["performance"]["native_e2e"]["vela"]["missing_observation_count"], 1)
+        for scope in ("standalone", "native_e2e"):
+            paired = result["performance"]["paired_vela_minus_kai"][scope]
+            self.assertEqual(paired["success_count"], 5)
+            self.assertEqual(paired["failure_count"], 0)
+            self.assertEqual(paired["missing_observation_count"], 1)
+            self.assertEqual(paired["paired_observation_count"], 5)
+
+    def test_paired_latency_uses_only_shared_valid_successes(self):
+        source, r2, kai, vela, kai_native, vela_native = sample_inputs()
+        baseline = build_comparison(source, r2, kai, vela, kai_native, vela_native, resamples=5, seed=17)
+        kai.extend([
+            decision("a", "easy", 10, repeat_index=1),
+            decision("b", "hard", 5000, repeat_index=1, status="timeout", confidence=None),
+            decision("c", "medium", 30, repeat_index=1),
+            decision("d", "easy", 40, repeat_index=1),
+            decision("e", "easy", 50, repeat_index=1),
+        ])
+        vela.extend([
+            decision("a", "easy", 20, repeat_index=1),
+            decision("b", "easy", 21, repeat_index=1),
+            decision("c", "easy", 5000, repeat_index=1, status="timeout", confidence=None),
+            decision("d", "hard", 41, repeat_index=1, server_forward_ms=None),
+            decision("e", "hard", 60, repeat_index=1),
+        ])
+        kai_native.extend([
+            native("a", FLASH, 10, repeat_index=1),
+            native("b", FLASH, 5000, repeat_index=1, status="timeout"),
+            native("c", STEP, 30, repeat_index=1),
+            native("d", FLASH, 40, repeat_index=1),
+            native("e", STEP, 50, repeat_index=1),
+        ])
+        vela_native.extend([
+            native("a", FLASH, 20, repeat_index=1),
+            native("b", STEP, 21, repeat_index=1),
+            native("c", FLASH, 5000, repeat_index=1, status="timeout"),
+            native("d", STEP, None, repeat_index=1),
+            native("e", STEP, 60, repeat_index=1),
+        ])
+        result = build_comparison(source, r2, kai, vela, kai_native, vela_native, resamples=5, seed=17)
+        for scope in ("standalone", "native_e2e"):
+            paired = result["performance"]["paired_vela_minus_kai"][scope]
+            self.assertEqual(paired["success_count"], 7)
+            self.assertEqual(paired["failure_count"], 2)
+            self.assertEqual(paired["missing_observation_count"], 1)
+            self.assertEqual(paired["paired_observation_count"], 7)
+            self.assertAlmostEqual(paired["mean"], 25 / 7)
+        self.assertEqual(result["controls"], baseline["controls"])
+        self.assertEqual(result["paired_bootstrap"], baseline["paired_bootstrap"])
 
     def test_native_latency_is_separated_by_entry_regime(self):
         source, r2, kai, vela, kai_native, vela_native = sample_inputs()
@@ -419,6 +509,27 @@ class VelaComparisonTests(unittest.TestCase):
                 pico_native_results=pico_native, resource_metrics={"pico_standalone": {"peak_container_memory_bytes": True}}, resamples=2,
             )
 
+    def test_pareto_uses_clean_success_latency_and_excludes_missing_forward_metrics(self):
+        source, r2, kai, vela, kai_native, vela_native = sample_inputs()
+        kai.append(decision("a", "easy", 5000, repeat_index=1, status="timeout", confidence=None, server_forward_ms=None))
+        for row in vela:
+            row["server_forward_ms"] = None
+        kai_native.append(native("a", FLASH, 5000, repeat_index=1, status="timeout"))
+        resources = {
+            control: {"peak_container_memory_bytes": 100}
+            for control in ("kai_standalone", "vela_standalone", "kai_native_semantic_router", "vela_native_semantic_router")
+        }
+        result = build_comparison(
+            source, r2, kai, vela, kai_native, vela_native,
+            resource_metrics=resources, resamples=2, seed=17,
+        )
+        pareto = result["pareto_analysis"]
+        self.assertEqual(pareto["candidates"]["kai_standalone"]["p95_model_only_forward_latency"], 48.0)
+        self.assertNotIn("vela_standalone", pareto["candidates"])
+        self.assertIn("missing_p95_model_only_forward_latency", pareto["excluded"]["vela_standalone"])
+        native_pareto = result["native_e2e_pareto_analysis"]
+        self.assertEqual(native_pareto["candidates"]["kai_native_semantic_router"]["p95_native_e2e_latency"], 6.8)
+
 
 class VelaComparisonCliTests(unittest.TestCase):
     def write_inputs(self, folder):
@@ -532,6 +643,30 @@ class VelaComparisonCliTests(unittest.TestCase):
             self.assertEqual(payload["performance"]["model_only_forward"]["pico"]["sample_count"], 6)
             self.assertEqual(payload["performance"]["paired_vela_minus_kai"]["standalone"]["paired_observation_count"], 6)
             self.assertEqual(payload["controls"]["kai_standalone"]["quality_case_count"], 5)
+
+    def test_cli_performance_csv_reports_separate_observation_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            dataset_path, paths = self.write_inputs(folder)
+            kai = [json.loads(line) for line in paths["kai"].read_text(encoding="utf-8").splitlines()]
+            kai.extend([
+                decision("a", "easy", 10, repeat_index=1),
+                decision("b", "hard", 5000, repeat_index=1, status="timeout", confidence=None, server_forward_ms=None),
+                decision("c", "medium", 30, repeat_index=1, server_forward_ms=None),
+            ])
+            paths["kai"].write_text("".join(json.dumps(row) + "\n" for row in kai), encoding="utf-8")
+            output = folder / "out"
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = comparison_main(self.cli_args(dataset_path, paths, output))
+            self.assertEqual(code, 0)
+            with (output / "performance.csv").open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            row = next(row for row in rows if row["section"] == "model_only_forward" and row["model_or_comparison"] == "kai")
+            self.assertEqual(row["success_count"], "6")
+            self.assertEqual(row["failure_count"], "1")
+            self.assertEqual(row["missing_observation_count"], "1")
+            self.assertEqual(row["failure_latency_sample_count"], "1")
+            self.assertEqual(row["failure_latency_mean"], "5000.0")
 
     def test_cli_latency_merge_does_not_hide_duplicate_decision_records(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -10,7 +10,13 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from step_router.semantic_evaluation.provenance import derive_verified_record
+from step_router.semantic_evaluation.provenance import (
+    MATCH_FIELDS,
+    REPEAT_LINK_FIELDS,
+    SOURCE_HASH_FIELDS,
+    derive_verified_record,
+    validate_source_hashes,
+)
 
 EXPECTED_IDENTITY = {
     "model_id": "vllm-sr/Decision-2.0-Kai-0.6B",
@@ -18,16 +24,6 @@ EXPECTED_IDENTITY = {
     "model_sha256": "bb806f31a14d4532a1b5e00984442128f47f46cbbc68e57e7623327c81cfb983",
     "manifest_sha256": "ca7bf2cff1494a5bfc51f4271f52557da0f3ce3b6f0f6e7a2b4118cb4965e92e",
 }
-MATCH_FIELDS = (
-    "model_sha256",
-    "prompt_hash",
-    "input_view",
-    "question_profile",
-    "difficulty",
-    "confidence",
-    "probabilities",
-    "input_tokens",
-)
 
 
 def sha256_file(path: Path) -> str:
@@ -81,9 +77,7 @@ def build_derived_records(
     *,
     source_hashes: dict[str, str],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    required_hashes = {"raw", "identity_card", "supplemental"}
-    if not required_hashes.issubset(source_hashes):
-        raise ValueError(f"source_hashes must include {sorted(required_hashes)}")
+    validate_source_hashes(source_hashes, required_fields=SOURCE_HASH_FIELDS)
     identity = normalize_identity_card(identity_card)
     raw = _index_unique(raw_records, "raw")
     supplemental = _index_unique(supplemental_records, "supplemental")
@@ -95,14 +89,6 @@ def build_derived_records(
         missing = sorted(set(raw_zero) - set(supplemental_by_case))
         extra = sorted(set(supplemental_by_case) - set(raw_zero))
         raise ValueError(f"supplemental case coverage mismatch: missing={missing}, extra={extra}")
-
-    for case_id, original in raw_zero.items():
-        supplement = supplemental_by_case[case_id]
-        for field in MATCH_FIELDS:
-            if original.get(field) != supplement.get(field):
-                raise ValueError(f"supplemental {field} mismatch for {case_id}")
-        if supplement.get("revision") != identity["revision"]:
-            raise ValueError(f"supplemental revision mismatch for {case_id}")
 
     for (case_id, repeat), row in raw.items():
         baseline = raw_zero[case_id]
@@ -117,7 +103,7 @@ def build_derived_records(
             "repeat_index": repeat,
             "supplemental_quality_case_id": case_id,
             "supplemental_quality_repeat_index": 0,
-            "matched_fields": list(MATCH_FIELDS),
+            "matched_fields": list(MATCH_FIELDS if repeat == 0 else REPEAT_LINK_FIELDS),
         }
         derived_rows.append(derive_verified_record(
             original,
@@ -125,6 +111,7 @@ def build_derived_records(
             EXPECTED_IDENTITY,
             linkage=linkage,
             source_hashes=source_hashes,
+            supplemental_observation=supplemental_by_case[case_id],
         ))
 
     metadata = {

@@ -48,6 +48,55 @@ def supplemental_record(**overrides):
 
 
 class DeriveVerifiedKaiRecordsTests(unittest.TestCase):
+    def test_rejects_supplemental_error_status(self):
+        with self.assertRaisesRegex(ValueError, "status"):
+            derive.build_derived_records(
+                [record()], IDENTITY_CARD, [supplemental_record(status="error")],
+                source_hashes={"raw": "b" * 64, "identity_card": "c" * 64, "supplemental": "d" * 64},
+            )
+
+    def test_rejects_supplemental_model_id_conflicting_with_fixed_identity(self):
+        with self.assertRaisesRegex(ValueError, "model_id"):
+            derive.build_derived_records(
+                [record()], IDENTITY_CARD, [supplemental_record(model_id="other/model")],
+                source_hashes={"raw": "b" * 64, "identity_card": "c" * 64, "supplemental": "d" * 64},
+            )
+
+    def test_rejects_matching_but_incorrect_raw_and_supplemental_model_sha256(self):
+        with self.assertRaisesRegex(ValueError, "model_sha256"):
+            derive.build_derived_records(
+                [record(model_sha256="0" * 64)], IDENTITY_CARD,
+                [supplemental_record(model_sha256="0" * 64)],
+                source_hashes={"raw": "b" * 64, "identity_card": "c" * 64, "supplemental": "d" * 64},
+            )
+
+    def test_rejects_explicit_original_revision_conflict(self):
+        with self.assertRaisesRegex(ValueError, "revision"):
+            derive.build_derived_records(
+                [record(revision="other-revision")], IDENTITY_CARD, [supplemental_record()],
+                source_hashes={"raw": "b" * 64, "identity_card": "c" * 64, "supplemental": "d" * 64},
+            )
+
+    def test_rejects_probabilities_missing_from_both_observations(self):
+        original = record()
+        supplement = supplemental_record()
+        original.pop("probabilities")
+        supplement.pop("probabilities")
+        with self.assertRaisesRegex(ValueError, "probabilities"):
+            derive.build_derived_records(
+                [original], IDENTITY_CARD, [supplement],
+                source_hashes={"raw": "b" * 64, "identity_card": "c" * 64, "supplemental": "d" * 64},
+            )
+
+    def test_rejects_malformed_source_hashes(self):
+        for value in ("b" * 63, "B" * 64, 7):
+            with self.subTest(value=value):
+                hashes = {"raw": "b" * 64, "identity_card": "c" * 64, "supplemental": value}
+                with self.assertRaisesRegex(ValueError, "source_hashes"):
+                    derive.build_derived_records(
+                        [record()], IDENTITY_CARD, [supplemental_record()], source_hashes=hashes,
+                    )
+
     def test_builds_marked_derivatives_and_enforces_repeat_zero_linkage(self):
         raw = [record(repeat_index=index) for index in range(3)]
         supplemental = [supplemental_record()]
@@ -64,6 +113,17 @@ class DeriveVerifiedKaiRecordsTests(unittest.TestCase):
         self.assertTrue(metadata["quality_predictions_match_original_repeat_zero"])
         self.assertTrue(metadata["original_performance_preserved"])
         self.assertEqual(metadata["source_hashes"]["supplemental"], "d" * 64)
+
+    def test_nonzero_repeat_linkage_only_claims_cross_repeat_fields(self):
+        rows, _ = derive.build_derived_records(
+            [record(repeat_index=0), record(repeat_index=1)], IDENTITY_CARD,
+            [supplemental_record()],
+            source_hashes={"raw": "b" * 64, "identity_card": "c" * 64, "supplemental": "d" * 64},
+        )
+        self.assertEqual(
+            set(rows[1]["supplemental_identity_evidence"]["linkage"]["matched_fields"]),
+            {"model_sha256", "prompt_hash", "input_view", "question_profile"},
+        )
 
     def test_rejects_prompt_prediction_and_input_identity_mismatches(self):
         for field, value in (
@@ -96,6 +156,22 @@ class DeriveVerifiedKaiRecordsTests(unittest.TestCase):
                 [record(repeat_index=0), record(repeat_index=1, prompt_hash="f" * 64)],
                 IDENTITY_CARD, [supplemental_record()], source_hashes=hashes,
             )
+
+    def test_rejects_required_fields_missing_from_both_observations(self):
+        for field in (
+            "status", "model_id", "model_sha256", "prompt_hash", "input_view", "question_profile",
+            "difficulty", "confidence", "probabilities", "input_tokens",
+        ):
+            with self.subTest(field=field):
+                raw = record()
+                supplemental = supplemental_record()
+                raw.pop(field)
+                supplemental.pop(field)
+                with self.assertRaisesRegex(ValueError, field):
+                    derive.build_derived_records(
+                        [raw], IDENTITY_CARD, [supplemental],
+                        source_hashes={"raw": "b" * 64, "identity_card": "c" * 64, "supplemental": "d" * 64},
+                    )
 
     def test_rejects_wrong_identity_card(self):
         card = {**IDENTITY_CARD, "model_sha256": "0" * 64}
