@@ -151,7 +151,10 @@ class FrozenIdentityIntegrationTests(unittest.TestCase):
             root = Path(directory)
             dataset, policy, decisions = write_inputs(root)
             record = runner_record(case())
-            for field in ("expected_model_identity", "observed_model_identity", "identity_validation", "runtime_meta"):
+            for field in (
+                "expected_model_identity", "observed_model_identity", "identity_validation",
+                "runtime_meta", "manifest_sha256",
+            ):
                 record.pop(field, None)
             write_decisions(decisions, record)
             result = run_evaluation(
@@ -159,6 +162,19 @@ class FrozenIdentityIntegrationTests(unittest.TestCase):
                 decisions_path=decisions, policy_path=policy, dry_run=True,
             )
             self.assertEqual(result["policy"]["validation"], "verified")
+
+    def test_top_level_manifest_hash_conflict_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dataset, policy, decisions = write_inputs(root)
+            record = runner_record(case())
+            record["manifest_sha256"] = "f" * 64
+            write_decisions(decisions, record)
+            with self.assertRaisesRegex(EvaluationError, "manifest_sha256"):
+                run_evaluation(
+                    dataset, root / "out", split="test", strategies=["R3"],
+                    decisions_path=decisions, policy_path=policy, dry_run=True,
+                )
 
     def test_observed_identity_conflict_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

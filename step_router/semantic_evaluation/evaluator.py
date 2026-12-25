@@ -613,6 +613,12 @@ def _validate_frozen_policy(
                     )
                 if not _identity_equal(key, actual, expected):
                     raise EvaluationError(f"frozen policy decision {case_id}: {key} mismatch")
+            if "manifest_sha256" in expected_nested_identity:
+                actual_manifest_sha256 = record.get("manifest_sha256")
+                if actual_manifest_sha256 not in (None, "") and actual_manifest_sha256 != expected_nested_identity["manifest_sha256"]:
+                    raise EvaluationError(
+                        f"frozen policy decision {case_id}: manifest_sha256 mismatch"
+                    )
             _validate_decision_identity_consistency(
                 case_id, record, expected_nested_identity
             )
