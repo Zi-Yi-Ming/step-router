@@ -26,7 +26,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--strategies", type=parse_strategies, default=["R0", "R1", "R2", "R3", "R4"])
     parser.add_argument("--decisions")
     parser.add_argument("--r2-results")
-    parser.add_argument("--policy")
+    parser.add_argument(
+        "--policy",
+        help="Frozen policy JSON; validates dataset, strategy arguments, and observation identity.",
+    )
     parser.add_argument("--hybrid-mode", choices=("protect_only", "rule_simple_review", "protect_else_semantic"),
                         default="protect_only")
     parser.add_argument("--confidence-threshold", type=float, default=0.8)
@@ -60,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     summary = {
         "run_id": result["run_id"],
         "dry_run": result.get("dry_run", False),
+        "evaluation_mode": result["evaluation_mode"],
         "output_dir": args.output_dir,
         "strategies": result["args"]["strategies"],
         "status_counts": result.get("status_counts"),

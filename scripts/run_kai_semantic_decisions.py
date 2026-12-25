@@ -200,6 +200,8 @@ def infer_one_http(
             "server_forward_ms": timing["forward_ms"],
             "server_total_ms": timing["total_ms"],
             "model_sha256": meta.get("model_sha256"),
+            "manifest_sha256": meta.get("manifest_sha256"),
+            "model_id": meta.get("model_id") or payload.get("model"),
             "runtime_meta": meta,
             "prompt_hash": canonical_hash(body),
             "input_view": view,
@@ -218,6 +220,10 @@ def infer_one_http(
             confidence_definition="choice_margin_normalized",
         )
         record["status"] = "timeout" if isinstance(exc, (TimeoutError, URLError)) else "error"
+        record["model_id"] = None
+        record["revision"] = None
+        record["model_sha256"] = None
+        record["manifest_sha256"] = None
         record["prompt_hash"] = canonical_hash(body)
         record["input_view"] = view
         record["question_profile"] = question_profile
@@ -464,7 +470,120 @@ def latency_summary(values: list[float]) -> dict[str, Any]:
     }
 
 
+def positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return parsed
+
+
+def warmup_count(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if not 0 <= parsed <= len(WARMUP_STATES):
+        raise argparse.ArgumentTypeError(f"must be between 0 and {len(WARMUP_STATES)}")
+    return parsed
+
+
+def validate_run_options(args: argparse.Namespace) -> None:
+    if not isinstance(args.performance_repeats, int) or isinstance(args.performance_repeats, bool) or args.performance_repeats <= 0:
+        raise ValueError("performance_repeats must be an integer greater than zero")
+    if not isinstance(args.warmup, int) or isinstance(args.warmup, bool) or not 0 <= args.warmup <= len(WARMUP_STATES):
+        raise ValueError(f"warmup must be an integer between 0 and {len(WARMUP_STATES)}")
+
+
+def identity_equal(field: str, observed: Any, expected: Any) -> bool:
+    if field == "model_id" and isinstance(observed, str) and isinstance(expected, str):
+        return observed == expected or ("/" not in observed and observed == expected.rsplit("/", 1)[-1])
+    return observed == expected
+
+
+def validate_identity(
+    record: dict[str, Any], expected: dict[str, Any], observed: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if observed is None:
+        runtime_meta = record.get("runtime_meta") or {}
+        observed = {
+            field: runtime_meta[field] if field in runtime_meta else record.get(field)
+            for field in expected
+        }
+    missing_fields = sorted(field for field, value in observed.items() if value is None or value == "")
+    conflicts = {
+        field: {"expected": expected_value, "observed": observed[field]}
+        for field, expected_value in expected.items()
+        if expected_value is not None and observed[field] not in (None, "")
+        and not identity_equal(field, observed[field], expected_value)
+    }
+    result = {
+        "status": "conflict" if conflicts else "missing" if missing_fields else "matched",
+        "missing_fields": missing_fields,
+        "conflicts": conflicts,
+    }
+    record["expected_model_identity"] = expected
+    record["observed_model_identity"] = observed
+    record["identity_validation"] = result
+    if conflicts and record.get("status") == "ok":
+        record["status"] = "identity_mismatch"
+        record["difficulty"] = None
+        record["confidence"] = None
+        record["probabilities"] = None
+        record["error"] = "model identity mismatch: " + ", ".join(sorted(conflicts))
+    return result
+
+
+def identity_summary(validations: list[dict[str, Any]]) -> dict[str, Any]:
+    missing_fields = sorted({field for item in validations for field in item["missing_fields"]})
+    conflict_counts: dict[str, int] = {}
+    for item in validations:
+        for field in item["conflicts"]:
+            conflict_counts[field] = conflict_counts.get(field, 0) + 1
+    return {
+        "status": "conflict" if conflict_counts else "missing" if missing_fields else "matched",
+        "missing_fields": missing_fields,
+        "conflicts": conflict_counts,
+    }
+
+
+def observed_identities(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    identities = []
+    seen = set()
+    for record in records:
+        identity = record.get("observed_model_identity")
+        if identity is None:
+            continue
+        key = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if key not in seen:
+            seen.add(key)
+            identities.append(identity)
+    return identities
+
+
+def attempt_summary(case_attempts: list[list[dict[str, Any]]], repeats: int) -> dict[str, Any]:
+    records = [record for attempts in case_attempts for record in attempts]
+    total_cases = len(case_attempts)
+    successful_cases = sum(bool(attempts) and attempts[0]["status"] == "ok" for attempts in case_attempts)
+    successful_attempts = sum(record["status"] == "ok" for record in records)
+    total_attempts = len(records)
+    failed_attempts = total_attempts - successful_attempts
+    expected_technical_attempts = total_cases * repeats
+    return {
+        "status": "completed" if total_attempts == expected_technical_attempts and failed_attempts == 0 else "completed_with_failures",
+        "total_cases": total_cases,
+        "successful_cases": successful_cases,
+        "total_attempts": total_attempts,
+        "successful_attempts": successful_attempts,
+        "failed_attempts": failed_attempts,
+        "expected_technical_attempts": expected_technical_attempts,
+    }
+
+
 def run_direct(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
+    validate_run_options(args)
     cases = load_cases(args.dataset, args.split)
     if not cases:
         raise ValueError(f"no cases found for split {args.split!r}")
@@ -476,6 +595,22 @@ def run_direct(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
         source = ensure_hardlink_view(source, view, args.revision)
     model, load_ms = load_model(source, args.device, args.threads)
     manifest = model.manifest
+    manifest_identity = manifest.get("identity") or {}
+    observed_model_identity = {
+        field: manifest.get(field)
+        for field in ("model_id", "revision", "model_sha256", "manifest_sha256")
+    }
+    observed_model_identity.update({
+        field: manifest_identity.get(field)
+        for field in ("model_id", "revision", "model_sha256", "manifest_sha256")
+        if manifest_identity.get(field) not in (None, "")
+    })
+    observed_model_identity["model_id"] = (
+        observed_model_identity.get("model_id") or manifest.get("repo_id")
+    )
+    expected_model_identity = {"model_id": args.repo_id, "revision": args.revision}
+    if args.repo_id == MODEL_ID and args.revision == MODEL_REVISION:
+        expected_model_identity["model_sha256"] = EXPECTED_MODEL_SHA256
     warmup_latencies: list[float] = []
     first_inference_ms = None
     for state in WARMUP_STATES[: args.warmup]:
@@ -487,38 +622,56 @@ def run_direct(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
         warmup_latencies.append(latency)
     decisions_path = args.output_dir / "decisions.jsonl"
     latency_path = args.output_dir / "latency-samples.jsonl"
-    all_latencies: list[float] = []
+    successful_latencies: list[float] = []
+    failure_latencies: list[float] = []
     statuses: dict[str, int] = {}
+    case_attempts: list[list[dict[str, Any]]] = []
+    identity_validations: list[dict[str, Any]] = []
     with decisions_path.open("w", encoding="utf-8") as decision_handle, latency_path.open("w", encoding="utf-8") as latency_handle:
         for case in cases:
             first_record = None
+            attempts: list[dict[str, Any]] = []
             for repeat_index in range(args.performance_repeats):
                 record, _ = infer_one(model, case, args.input_view, args.question_profile)
                 record.update({
                     "run_id": run_id,
                     "repeat_index": repeat_index,
-                    "model_sha256": manifest.get("identity", {}).get("model_sha256"),
+                    "model_id": observed_model_identity.get("model_id"),
+                    "revision": observed_model_identity.get("revision"),
+                    "model_sha256": observed_model_identity.get("model_sha256"),
                     "tokenizer_sha256": manifest.get("files_sha256", {}).get("tokenizer.json"),
                     "preprocess_hash": sha256_file(Path(__file__)),
                     "device": args.device,
                     "threads": args.threads,
                 })
+                identity_validations.append(validate_identity(record, expected_model_identity, observed_model_identity))
                 statuses[record["status"]] = statuses.get(record["status"], 0) + 1
-                all_latencies.append(record["latency_ms"])
+                if record["status"] == "ok":
+                    successful_latencies.append(record["latency_ms"])
+                else:
+                    failure_latencies.append(record["latency_ms"])
                 latency_handle.write(json.dumps(record, ensure_ascii=False) + "\n")
                 if first_record is None:
                     first_record = record
+                attempts.append(record)
+            case_attempts.append(attempts)
             decision_handle.write(json.dumps(first_record, ensure_ascii=False) + "\n")
             decision_handle.flush()
             latency_handle.flush()
     metadata = {
-        "status": "completed" if statuses.get("ok", 0) == len(cases) else "completed_with_failures",
+        **attempt_summary(case_attempts, args.performance_repeats),
         "run_id": run_id,
         "git_sha": git_sha(),
         "dataset": str(args.dataset.resolve()),
         "dataset_sha256": sha256_file(args.dataset),
         "split": args.split,
         "case_count": len(cases),
+        "expected_model_identity": expected_model_identity,
+        "observed_model_identity": observed_model_identity,
+        "observed_model_identities": observed_identities([
+            record for attempts in case_attempts for record in attempts
+        ]),
+        "identity_validation": identity_summary(identity_validations),
         "model_id": args.repo_id,
         "model_revision": args.revision,
         "model_path": str(source),
@@ -533,13 +686,14 @@ def run_direct(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
         "question_profile": args.question_profile,
         "prompt_hash": canonical_hash({"question": complexity_question(args.question_profile)}),
         "class_order": CLASS_ORDER,
-        "warmup_requests": args.warmup,
+        "warmup_requests": len(warmup_latencies),
         "performance_repeats": args.performance_repeats,
         "seed": args.seed,
         "model_load_ms": load_ms,
         "first_inference_ms": first_inference_ms,
         "warmup_latency": latency_summary(warmup_latencies),
-        "inference_latency": latency_summary(all_latencies),
+        "inference_latency": latency_summary(successful_latencies),
+        "failure_latency": latency_summary(failure_latencies),
         "statuses": statuses,
         "hardware": hardware_metadata(),
         "process": process_metrics(),
@@ -599,11 +753,28 @@ def container_peak_memory(container: str | None) -> int | None:
 
 
 def run_srun(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
+    validate_run_options(args)
     cases = load_cases(args.dataset, args.split)
     if not cases:
         raise ValueError(f"no cases found for split {args.split!r}")
     args.output_dir.mkdir(parents=True, exist_ok=False)
     card = served_model_card(args.base_url)
+    expected_model_identity = {
+        "model_id": MODEL_ID,
+        "revision": MODEL_REVISION,
+        "model_sha256": EXPECTED_MODEL_SHA256,
+        "manifest_sha256": EXPECTED_MANIFEST_SHA256,
+    }
+    observed_model_identity = {
+        "model_id": card.get("id"),
+        "revision": card.get("revision"),
+        "model_sha256": card.get("model_sha256"),
+        "manifest_sha256": card.get("manifest_sha256"),
+    }
+    startup_validation = validate_identity({"status": "ok", **observed_model_identity}, expected_model_identity, observed_model_identity)
+    if startup_validation["conflicts"]:
+        raise ValueError(f"unexpected served model identity: {startup_validation['conflicts']}")
+    identity_validations = [startup_validation]
     warmup_latencies: list[float] = []
     first_inference_ms = None
     for index, state in enumerate(WARMUP_STATES[: args.warmup]):
@@ -611,6 +782,7 @@ def run_srun(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
             f"warmup-{index}", {"messages": [{"role": "user", "content": state}], "tools": []},
             args.base_url, args.input_view, question_profile=args.question_profile,
         )
+        identity_validations.append(validate_identity(record, expected_model_identity))
         if record["status"] != "ok":
             raise RuntimeError(f"warmup failed: {record.get('error')}")
         if first_inference_ms is None:
@@ -618,12 +790,14 @@ def run_srun(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
         warmup_latencies.append(record["latency_ms"])
     decisions_path = args.output_dir / "decisions.jsonl"
     latency_path = args.output_dir / "latency-samples.jsonl"
-    all_latencies: list[float] = []
+    successful_latencies: list[float] = []
+    failure_latencies: list[float] = []
     statuses: dict[str, int] = {}
-    successful_cases = 0
+    case_attempts: list[list[dict[str, Any]]] = []
     with decisions_path.open("w", encoding="utf-8") as decision_handle, latency_path.open("w", encoding="utf-8") as latency_handle:
         for case in cases:
             first_record = None
+            attempts: list[dict[str, Any]] = []
             for repeat_index in range(args.performance_repeats):
                 record = infer_one_http(
                     case["id"], case, args.base_url, args.input_view, question_profile=args.question_profile
@@ -631,30 +805,39 @@ def run_srun(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
                 record.update({
                     "run_id": run_id,
                     "repeat_index": repeat_index,
-                    "model_id": MODEL_ID,
-                    "revision": MODEL_REVISION,
                     "preprocess_hash": sha256_file(Path(__file__)),
                     "device": "cpu",
                     "threads": args.threads,
                 })
+                identity_validations.append(validate_identity(record, expected_model_identity))
                 statuses[record["status"]] = statuses.get(record["status"], 0) + 1
-                all_latencies.append(record["latency_ms"])
+                if record["status"] == "ok":
+                    successful_latencies.append(record["latency_ms"])
+                else:
+                    failure_latencies.append(record["latency_ms"])
                 latency_handle.write(json.dumps(record, ensure_ascii=False) + "\n")
                 if first_record is None:
                     first_record = record
-            successful_cases += int(first_record["status"] == "ok")
+                attempts.append(record)
+            case_attempts.append(attempts)
             decision_handle.write(json.dumps(first_record, ensure_ascii=False) + "\n")
             decision_handle.flush()
             latency_handle.flush()
     metadata = {
-        "status": "completed" if successful_cases == len(cases) else "completed_with_failures",
+        **attempt_summary(case_attempts, args.performance_repeats),
         "run_id": run_id,
         "git_sha": git_sha(),
         "dataset": str(args.dataset.resolve()),
         "dataset_sha256": sha256_file(args.dataset),
         "split": args.split,
         "case_count": len(cases),
-        "successful_cases": successful_cases,
+        "expected_model_identity": expected_model_identity,
+        "observed_model_identity": case_attempts[0][0]["observed_model_identity"],
+        "observed_model_identities": observed_identities([
+            record for attempts in case_attempts for record in attempts
+        ]),
+        "startup_model_identity": observed_model_identity,
+        "identity_validation": identity_summary(identity_validations),
         "model_id": MODEL_ID,
         "model_revision": MODEL_REVISION,
         "model_sha256": card["model_sha256"],
@@ -672,14 +855,15 @@ def run_srun(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
         "question_profile": args.question_profile,
         "prompt_hash": canonical_hash({"question": complexity_question(args.question_profile)}),
         "class_order": CLASS_ORDER,
-        "warmup_requests": args.warmup,
+        "warmup_requests": len(warmup_latencies),
         "performance_repeats": args.performance_repeats,
         "seed": args.seed,
         "model_load_ms": args.model_load_ms,
         "model_load_note": "measured from container start to /health ready; supplied by operator",
         "first_inference_ms": first_inference_ms,
         "warmup_latency": latency_summary(warmup_latencies),
-        "inference_latency": latency_summary(all_latencies),
+        "inference_latency": latency_summary(successful_latencies),
+        "failure_latency": latency_summary(failure_latencies),
         "statuses": statuses,
         "hardware": hardware_metadata(),
         "runtime_process": docker_stats(args.runtime_container),
@@ -729,8 +913,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--input-view", choices=["current-user", "request-json"], default="current-user")
     parser.add_argument("--question-profile", choices=["custom", "upstream-canonical"], default="upstream-canonical")
-    parser.add_argument("--warmup", type=int, default=3)
-    parser.add_argument("--performance-repeats", type=int, default=1)
+    parser.add_argument("--warmup", type=warmup_count, default=3)
+    parser.add_argument("--performance-repeats", type=positive_int, default=1)
     parser.add_argument("--seed", type=int, default=20261225)
     parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--run-id")

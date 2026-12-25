@@ -196,13 +196,26 @@ R3 真正输出 easy / medium / hard，因此可以计算分类指标；R4 的�
 
 ### 8.3 R3 相对 R2 的收益
 
-R2 与 R3 在 40/80 个 case 上选择不同模型：
+R2 与 R3 在 40/80 个 case 上选择不同模型：38 个 Step 5→Flash，2 个 Flash→Step 5。逐例按 `acceptable_models` 复核后，这 40 个变化可分为：
 
-- 23 个 Flash-only easy 由 R2 的 Step 5 改为 R3 的 Flash；
-- 13 个 Step 5-preferred 被 R3 错误降到 Flash；
-- 其余变化涉及两模型均可接受或显式/保护场景。
+| 变化类型 | 数量 | 说明 |
+|---|---:|---|
+| 修正严格错误 | 20 | R2 把 Flash-only acceptable 样本路由到 Step 5，R3 改为可接受的 Flash；其中 16 个 easy、3 个 hard、1 个 medium |
+| 新增严格错误 | 5 | R2 的 Step 5 可接受，R3 错误降到 Flash：`sr-054`、`sr-056`、`sr-064`、`sr-080`、`sr-095` |
+| 双方均可接受 | 15 | 两边都满足 `acceptable_models`，但 preferred tie-breaker 可能改变 |
+| 原本错误且仍未修正 | 0 | 本次 40 个变化中没有此类 case |
 
-R3 另有 8 个 `step5_preferred_to_flash_rate` 样本属于两模型均可接受，因此 13/35 口径大于严格的 5/22。R3 的核心价值是“减少保守规则对简单任务的过度路由”，而不是“更安全地识别所有复杂任务”。
+Flash-only easy 共 26 条，完整 R2→R3 迁移矩阵为：
+
+| R2 \ R3 | Flash | Step 5 | 合计 |
+|---|---:|---:|---:|
+| Flash | 7 | 0 | 7 |
+| Step 5 | 16 | 3 | 19 |
+| 合计 | 23 | 3 | 26 |
+
+因此，23 是 R3 最终正确选择 Flash 的 Flash-only easy 数量，不是新增的正确降级数量；其中只有 16 条真正由 R2 的 Step 5 迁移到 Flash，另外 7 条 R2 原本已选 Flash。
+
+从 preferred tie-breaker 看，40 个变化中有 27 个从不偏好变为偏好、13 个从偏好变为不偏好；后者包含上述 5 个严格错误和 8 个双方均可接受的 preferred mismatch。R3 另有 8 个 `step5_preferred_to_flash_rate` 样本属于两模型均可接受，因此 13/35 口径大于严格的 5/22。R3 的核心价值是“减少保守规则对简单任务的过度路由”，而不是“更安全地识别所有复杂任务”。
 
 ### 8.4 R4 的保护规则归因
 
@@ -212,6 +225,15 @@ R4 相对 R3 只改变 7 个 case：
 - 4 个 Flash-only acceptable 从 Flash 回退到 Step 5：`sr-053`、`sr-068` 是 easy；`sr-092`、`sr-094` 是 hard。
 
 净效果：preferred 56→55（−1），acceptable 69→66（−3），严格 `unsafe_downgrade_rate` 5→4（−1）。R4 的严格安全改善必须归因于保护规则，不能归因于 Kai 分类能力提升。
+
+在 automatic-only 76 例中，Native 与 R3 的最终路由完全相同；R4 相对该语义基线改变 5 个 case：`sr-053`、`sr-068`、`sr-092`、`sr-094` 从 Flash 回退到 Step 5，`sr-119` 从 Flash 回退到 Step 5。前四条都是 Flash-only acceptable，新增四次过度路由；`sr-119` 两模型均可接受，不改变严格指标。显式入口的 `sr-054`、`sr-096` 不在 automatic-only 子集中。
+
+| automatic-only 策略 | unsafe downgrade | over-routing |
+|---|---:|---:|
+| Native / R3 | 4/20 | 6/33 |
+| R4 | 4/20 | 10/33 |
+
+因此，当前保护规则没有在 automatic-only 子集减少严格错误降级，反而额外增加四次过度路由；总体 `unsafe_downgrade_rate` 从 5 降到 4 的改善来自显式入口 `sr-054` 的保护，而不是自动语义路径。该结论仅描述当前 synthetic 样本，不能外推为生产保护规则无效或有效。
 
 ### 8.5 R3 与 Native Semantic 差异归因
 

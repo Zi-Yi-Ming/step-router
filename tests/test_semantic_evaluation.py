@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import subprocess
 import sys
@@ -20,6 +21,36 @@ from step_router.semantic_evaluation import (
 
 FLASH = "step-3.7-flash"
 STEP = "step-5"
+MODEL_ID = "synthetic-decision-model"
+MODEL_REVISION = "unit-test"
+MODEL_SHA256 = "a" * 64
+QUESTION_PROFILE = "unit-test-profile"
+INPUT_VIEW = "current-user"
+QUESTION_TEMPLATE = {
+    "type": "choice",
+    "instructions": "Synthetic difficulty question",
+    "criteria": {"easy": "simple", "medium": "moderate", "hard": "complex"},
+}
+
+
+def canonical_hash(value):
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+PROMPT_SHA256 = canonical_hash({"question": QUESTION_TEMPLATE})
+
+
+def prompt_hash(case_row):
+    state = next(
+        message["content"] for message in reversed(case_row["messages"])
+        if message.get("role") == "user" and isinstance(message.get("content"), str) and message["content"]
+    )
+    return canonical_hash({
+        "state": state,
+        "questions": {"complexity": QUESTION_TEMPLATE},
+        "options": {"return_meta": True},
+    })
 
 
 def case(case_id, **overrides):
@@ -63,8 +94,12 @@ def decision(case_id, difficulty="easy", confidence=0.9, **overrides):
         "difficulty": difficulty,
         "confidence": confidence,
         "probabilities": {"easy": confidence, "medium": 0.05, "hard": 0.05},
-        "model_id": "synthetic-decision-model",
-        "revision": "unit-test",
+        "model_id": MODEL_ID,
+        "revision": MODEL_REVISION,
+        "model_sha256": MODEL_SHA256,
+        "question_profile": QUESTION_PROFILE,
+        "input_view": INPUT_VIEW,
+        "prompt_hash": prompt_hash(case(case_id)),
         "latency_ms": 12.5,
         "error": None,
     }
@@ -502,7 +537,7 @@ def write_inputs(tmp, cases):
     decisions_path = Path(tmp) / "decisions.jsonl"
     r2_path = Path(tmp) / "r2.jsonl"
     dataset_path.write_text(json.dumps(dataset(cases)), encoding="utf-8")
-    decisions = [decision(row["id"], row["difficulty"]) for row in cases]
+    decisions = [decision(row["id"], row["difficulty"], prompt_hash=prompt_hash(row)) for row in cases]
     decisions_path.write_text("".join(json.dumps(row) + "\n" for row in decisions), encoding="utf-8")
     r2_rows = [native(row["id"], selected_model=FLASH if row["difficulty"] == "easy" else STEP,
                       selected_decision="flash-simple" if row["difficulty"] == "easy" else "step-hard")
@@ -511,13 +546,337 @@ def write_inputs(tmp, cases):
     return dataset_path, decisions_path, r2_path
 
 
+def frozen_policy(dataset_path):
+    source = json.loads(Path(dataset_path).read_text(encoding="utf-8"))
+    return {
+        "schema_version": 1,
+        "policy_revision": "test-v1",
+        "selection_split": "development",
+        "test_set_touched_before_freeze": False,
+        "dataset": {
+            "version": source["dataset_version"],
+            "sha256": hashlib.sha256(Path(dataset_path).read_bytes()).hexdigest(),
+        },
+        "model": {"id": MODEL_ID, "revision": MODEL_REVISION, "model_sha256": MODEL_SHA256},
+        "decision": {
+            "question_profile": QUESTION_PROFILE,
+            "input_view": INPUT_VIEW,
+            "instructions": QUESTION_TEMPLATE["instructions"],
+            "criteria": QUESTION_TEMPLATE["criteria"],
+            "prompt_sha256": PROMPT_SHA256,
+        },
+        "strategies": {
+            "R0": {"kind": "fixed", "model": STEP},
+            "R1": {"kind": "fixed", "model": FLASH},
+            "R2": {"kind": "native_rule_observation", "approximation": False},
+            "R3": {
+                "kind": "semantic_mapping",
+                "mapping": {"easy": FLASH, "medium": STEP, "hard": STEP},
+                "fallback": STEP,
+            },
+            "R4": {
+                "kind": "offline_hybrid_composition",
+                "mode": "protect_only",
+                "confidence_threshold": 0.5,
+                "threshold_used": False,
+                "protected_fields": ["explicit_model", "requires_history", "active_tool_loop"],
+            },
+        },
+    }
+
+
+def write_policy(tmp, dataset_path, policy=None):
+    path = Path(tmp) / "policy.json"
+    value = frozen_policy(dataset_path) if policy is None else policy
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return path
+
+
+class FrozenPolicyTests(unittest.TestCase):
+    def test_frozen_policy_accepts_served_short_model_id_but_not_other_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            policy = frozen_policy(paths[0])
+            policy["model"]["id"] = "vendor/synthetic-decision-model"
+            rows = [json.loads(line) for line in paths[1].read_text(encoding="utf-8").splitlines()]
+            rows[0]["model_id"] = "synthetic-decision-model"
+            paths[1].write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            run = run_evaluation(
+                paths[0], Path(tmp) / "out-short", strategies=["R3"],
+                decisions_path=paths[1], policy_path=write_policy(tmp, paths[0], policy),
+            )
+            self.assertEqual(run["policy"]["validation"], "verified")
+
+            rows[0]["model_id"] = "other/synthetic-decision-model"
+            paths[1].write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            with self.assertRaisesRegex(EvaluationError, "model_id"):
+                run_evaluation(
+                    paths[0], Path(tmp) / "out-other", strategies=["R3"],
+                    decisions_path=paths[1], policy_path=write_policy(tmp, paths[0], policy),
+                )
+
+    def test_frozen_policy_rejects_prompt_template_hash_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            policy = frozen_policy(paths[0])
+            policy["decision"]["instructions"] = "Different question"
+            with self.assertRaisesRegex(EvaluationError, "prompt_sha256"):
+                run_evaluation(
+                    paths[0], Path(tmp) / "out", strategies=["R3"],
+                    decisions_path=paths[1], policy_path=write_policy(tmp, paths[0], policy),
+                )
+
+    def test_frozen_policy_rejects_missing_or_mismatched_record_prompt_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            original = [json.loads(line) for line in paths[1].read_text(encoding="utf-8").splitlines()]
+            for value in (None, "0" * 64):
+                with self.subTest(prompt_hash=value):
+                    rows = [dict(original[0])]
+                    if value is None:
+                        rows[0].pop("prompt_hash")
+                    else:
+                        rows[0]["prompt_hash"] = value
+                    paths[1].write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                    with self.assertRaisesRegex(EvaluationError, "prompt_hash"):
+                        run_evaluation(
+                            paths[0], Path(tmp) / f"out-{value}", strategies=["R3"],
+                            decisions_path=paths[1], policy_path=write_policy(tmp, paths[0]),
+                        )
+
+    def test_frozen_rule_simple_review_requires_threshold_used_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            policy = frozen_policy(paths[0])
+            policy["strategies"]["R4"].update({
+                "mode": "rule_simple_review", "confidence_threshold": 0.8,
+            })
+            policy["strategies"]["R4"].pop("threshold_used")
+            with self.assertRaisesRegex(EvaluationError, "threshold_used"):
+                run_evaluation(
+                    paths[0], Path(tmp) / "out", strategies=["R4"],
+                    decisions_path=paths[1], r2_results_path=paths[2],
+                    hybrid_mode="rule_simple_review", confidence_threshold=0.8,
+                    policy_path=write_policy(tmp, paths[0], policy),
+                )
+
+    def test_frozen_policy_rejects_dataset_hash_and_version_mismatches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a"), case("b", split="test")])
+            for field, value in (("sha256", "0" * 64), ("version", "other-v1")):
+                with self.subTest(field=field):
+                    policy = frozen_policy(paths[0])
+                    policy["dataset"][field] = value
+                    output = Path(tmp) / f"out-{field}"
+                    with self.assertRaisesRegex(EvaluationError, field):
+                        run_evaluation(
+                            paths[0], output, split="test", strategies=["R0"],
+                            policy_path=write_policy(tmp, paths[0], policy),
+                        )
+                    self.assertFalse(output.exists())
+
+    def test_frozen_policy_rejects_decision_identity_and_prompt_mismatches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            mismatches = {
+                "model_id": "other-model",
+                "revision": "other-revision",
+                "model_sha256": "b" * 64,
+                "question_profile": "other-profile",
+                "input_view": "all-messages",
+            }
+            for field, value in mismatches.items():
+                with self.subTest(field=field):
+                    rows = [json.loads(line) for line in paths[1].read_text(encoding="utf-8").splitlines()]
+                    rows[0] = decision("a")
+                    rows[0][field] = value
+                    paths[1].write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+                    with self.assertRaisesRegex(EvaluationError, field):
+                        run_evaluation(
+                            paths[0], Path(tmp) / f"out-{field}", strategies=["R3"],
+                            decisions_path=paths[1], policy_path=write_policy(tmp, paths[0]),
+                        )
+
+    def test_frozen_policy_rejects_missing_required_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            for section, field in (
+                ("model", "id"), ("model", "revision"), ("model", "model_sha256"),
+                ("decision", "question_profile"), ("decision", "input_view"),
+            ):
+                with self.subTest(section=section, field=field):
+                    policy = frozen_policy(paths[0])
+                    policy[section].pop(field)
+                    with self.assertRaisesRegex(EvaluationError, field):
+                        run_evaluation(
+                            paths[0], Path(tmp) / f"out-{section}-{field}", strategies=["R3"],
+                            decisions_path=paths[1], policy_path=write_policy(tmp, paths[0], policy),
+                        )
+            rows = [json.loads(line) for line in paths[1].read_text(encoding="utf-8").splitlines()]
+            rows[0].pop("model_sha256")
+            paths[1].write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            with self.assertRaisesRegex(EvaluationError, "model_sha256"):
+                run_evaluation(
+                    paths[0], Path(tmp) / "out-record", strategies=["R3"],
+                    decisions_path=paths[1], policy_path=write_policy(tmp, paths[0]),
+                )
+
+    def test_frozen_policy_rejects_r3_mapping_mismatch_for_r3_and_r4(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            policy = frozen_policy(paths[0])
+            policy["strategies"]["R3"]["mapping"]["easy"] = STEP
+            for strategy in ("R3", "R4"):
+                with self.subTest(strategy=strategy):
+                    with self.assertRaisesRegex(EvaluationError, "R3.*mapping"):
+                        run_evaluation(
+                            paths[0], Path(tmp) / f"out-{strategy}", strategies=[strategy],
+                            decisions_path=paths[1], policy_path=write_policy(tmp, paths[0], policy),
+                        )
+
+    def test_frozen_policy_rejects_r4_mode_and_effective_threshold_mismatches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            with self.assertRaisesRegex(EvaluationError, "R4.*mode"):
+                run_evaluation(
+                    paths[0], Path(tmp) / "out-mode", strategies=["R4"],
+                    decisions_path=paths[1], r2_results_path=paths[2],
+                    hybrid_mode="rule_simple_review", policy_path=write_policy(tmp, paths[0]),
+                )
+            policy = frozen_policy(paths[0])
+            policy["strategies"]["R4"].update({
+                "mode": "rule_simple_review", "threshold_used": True, "confidence_threshold": 0.75,
+            })
+            with self.assertRaisesRegex(EvaluationError, "threshold"):
+                run_evaluation(
+                    paths[0], Path(tmp) / "out-threshold", strategies=["R4"],
+                    decisions_path=paths[1], r2_results_path=paths[2],
+                    hybrid_mode="rule_simple_review", confidence_threshold=0.8,
+                    policy_path=write_policy(tmp, paths[0], policy),
+                )
+            run = run_evaluation(
+                paths[0], Path(tmp) / "out-valid-threshold", strategies=["R4"],
+                decisions_path=paths[1], r2_results_path=paths[2],
+                hybrid_mode="rule_simple_review", confidence_threshold=0.75,
+                policy_path=write_policy(tmp, paths[0], policy),
+            )
+            self.assertEqual(run["policy"]["validation"], "verified")
+
+    def test_frozen_r0_r1_does_not_require_model_inputs_or_other_strategies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            policy = frozen_policy(paths[0])
+            policy.pop("model")
+            policy.pop("decision")
+            for strategy in ("R2", "R3", "R4"):
+                policy["strategies"].pop(strategy)
+            run = run_evaluation(
+                paths[0], Path(tmp) / "out", strategies=["R0", "R1"],
+                hybrid_mode="rule_simple_review", confidence_threshold=0.1,
+                policy_path=write_policy(tmp, paths[0], policy),
+            )
+            self.assertEqual(run["evaluation_mode"], "frozen_policy")
+            self.assertTrue(run["tuning"]["frozen_from_recorded_args"])
+            self.assertEqual(run["missing_records"], {"decisions": ["a"], "r2_results": ["a"]})
+
+    def test_frozen_r2_does_not_require_semantic_model_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            policy = frozen_policy(paths[0])
+            policy.pop("model")
+            policy.pop("decision")
+            run = run_evaluation(
+                paths[0], Path(tmp) / "out", strategies=["R2"], r2_results_path=paths[2],
+                policy_path=write_policy(tmp, paths[0], policy),
+            )
+            self.assertEqual(run["evaluation_mode"], "frozen_policy")
+            self.assertEqual(run["args"]["strategies"], ["R2"])
+
+    def test_frozen_r3_does_not_require_native_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            policy = frozen_policy(paths[0])
+            policy["strategies"].pop("R4")
+            run = run_evaluation(
+                paths[0], Path(tmp) / "out", strategies=["R3"], decisions_path=paths[1],
+                policy_path=write_policy(tmp, paths[0], policy),
+            )
+            self.assertEqual(run["evaluation_mode"], "frozen_policy")
+
+    def test_frozen_r4_protect_only_does_not_require_native_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            run = run_evaluation(
+                paths[0], Path(tmp) / "out", strategies=["R4"], decisions_path=paths[1],
+                hybrid_mode="protect_only", policy_path=write_policy(tmp, paths[0]),
+            )
+            self.assertEqual(run["evaluation_mode"], "frozen_policy")
+            self.assertEqual(run["policy"]["validation"], "verified")
+
+    def test_frozen_observation_strategies_reject_missing_required_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            cases = (
+                (["R2"], {}, "r2_results"),
+                (["R3"], {"decisions_path": None}, "decisions"),
+                (["R4"], {"decisions_path": paths[1], "hybrid_mode": "rule_simple_review"}, "r2_results"),
+            )
+            for strategies, kwargs, field in cases:
+                with self.subTest(strategies=strategies, field=field):
+                    policy = frozen_policy(paths[0])
+                    if strategies == ["R4"]:
+                        policy["strategies"]["R4"].update({
+                            "mode": "rule_simple_review", "threshold_used": True,
+                            "confidence_threshold": 0.8,
+                        })
+                    with self.assertRaisesRegex(EvaluationError, field):
+                        run_evaluation(
+                            paths[0], Path(tmp) / f"out-{'-'.join(strategies)}-{field}",
+                            strategies=strategies, policy_path=write_policy(tmp, paths[0], policy), **kwargs,
+                        )
+
+    def test_frozen_policy_rejects_incomplete_selected_observation_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a"), case("b")])
+            paths[1].write_text(
+                (paths[1].read_text(encoding="utf-8").splitlines()[0] + "\n"), encoding="utf-8"
+            )
+            paths[2].write_text(
+                (paths[2].read_text(encoding="utf-8").splitlines()[0] + "\n"), encoding="utf-8"
+            )
+            for strategy, kwargs, field in (
+                ("R2", {"r2_results_path": paths[2]}, "r2_results"),
+                ("R3", {"decisions_path": paths[1]}, "decisions"),
+            ):
+                with self.subTest(strategy=strategy):
+                    with self.assertRaisesRegex(EvaluationError, field):
+                        run_evaluation(
+                            paths[0], Path(tmp) / f"out-{strategy}", strategies=[strategy],
+                            policy_path=write_policy(tmp, paths[0]), **kwargs,
+                        )
+
+    def test_exploratory_run_remains_compatible_and_does_not_claim_frozen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = write_inputs(tmp, [case("a")])
+            rows = [json.loads(line) for line in paths[1].read_text(encoding="utf-8").splitlines()]
+            rows[0].pop("model_sha256")
+            paths[1].write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            run = run_evaluation(
+                paths[0], Path(tmp) / "out", strategies=["R3"], decisions_path=paths[1],
+                hybrid_mode="protect_else_semantic", confidence_threshold=0.73,
+            )
+            self.assertEqual(run["evaluation_mode"], "exploratory")
+            self.assertFalse(run["tuning"]["frozen_from_recorded_args"])
+            self.assertIsNone(run["tuning"]["test_set_tuning_performed"])
+            self.assertEqual(run["policy"]["validation"], "not_requested")
+
+
 class OutputTests(unittest.TestCase):
     def test_offline_run_writes_all_artifacts_and_records_provenance(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths = write_inputs(tmp, [case("a"), case("b", split="test", difficulty="hard")])
             output = Path(tmp) / "out"
-            policy = Path(tmp) / "policy.json"
-            policy.write_text(json.dumps({"policy_revision": "test-v1"}), encoding="utf-8")
+            policy = write_policy(tmp, paths[0])
             run = run_evaluation(
                 paths[0], output, decisions_path=paths[1], r2_results_path=paths[2],
                 strategies=["R0", "R1", "R2", "R3", "R4"], run_id="fixed", seed=17,
@@ -531,6 +890,10 @@ class OutputTests(unittest.TestCase):
             self.assertEqual({path.name for path in output.iterdir()}, expected)
             self.assertEqual(run["provenance"]["native_integration"], False)
             self.assertEqual(run["dataset"]["dataset_version"], "unit-test-v1")
+            self.assertEqual(run["evaluation_mode"], "frozen_policy")
+            self.assertEqual(run["policy"]["validation"], "verified")
+            self.assertTrue(run["tuning"]["frozen_from_recorded_args"])
+            self.assertIsNone(run["tuning"]["test_set_tuning_performed"])
             self.assertEqual(set(run["input_hashes"]), {"dataset", "decisions", "r2_results", "policy"})
             self.assertEqual(run["policy"]["policy_revision"], "test-v1")
             self.assertTrue(all(len(value) == 64 for value in run["input_hashes"].values() if value))
@@ -644,5 +1007,7 @@ class OutputTests(unittest.TestCase):
             completed = subprocess.run(command, cwd=Path(__file__).resolve().parents[1],
                                        capture_output=True, text=True, check=False)
             self.assertEqual(completed.returncode, 0, completed.stderr)
-            self.assertIn("dry_run", completed.stdout)
+            summary = json.loads(completed.stdout)
+            self.assertTrue(summary["dry_run"])
+            self.assertEqual(summary["evaluation_mode"], "exploratory")
             self.assertFalse(output.exists())

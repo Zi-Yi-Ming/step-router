@@ -43,7 +43,13 @@ def sample_family_weights(families: list[str], rng: random.Random, draws: int) -
     return Counter(rng.choice(families) for _ in range(draws))
 
 
+def _validate_resamples(resamples: int) -> None:
+    if not isinstance(resamples, int) or isinstance(resamples, bool) or resamples <= 0:
+        raise ValueError("resamples must be a positive integer")
+
+
 def resample_family_weights(families: list[str], resamples: int, seed: int) -> list[Counter[str]]:
+    _validate_resamples(resamples)
     rng = random.Random(seed)
     return [sample_family_weights(families, rng, len(families)) for _ in range(resamples)]
 
@@ -78,6 +84,54 @@ def _selected(case: dict[str, Any], row: dict[str, Any], metric: str) -> int:
     return int(model == STEP)
 
 
+def _valid_row(row: dict[str, Any] | None) -> bool:
+    if row is None or row.get("status") != "ok":
+        return False
+    model = row.get("selected_model")
+    return isinstance(model, str) and model in MODELS
+
+
+def _sample_kind(row: dict[str, Any] | None) -> str:
+    if row is None:
+        return "missing"
+    if row.get("status") == "unavailable":
+        return "unavailable"
+    return "valid" if _valid_row(row) else "failed"
+
+
+def sample_counts(
+    cases: list[dict[str, Any]],
+    by: dict[tuple[str, str], dict[str, Any]],
+    strategy: str,
+) -> dict[str, int]:
+    counts = {"missing": 0, "failed": 0, "unavailable": 0, "valid": 0}
+    for case in cases:
+        counts[_sample_kind(by.get((strategy, case["id"])))] += 1
+    return counts
+
+
+def _paired_sample_counts(
+    cases: list[dict[str, Any]],
+    by: dict[tuple[str, str], dict[str, Any]],
+    left: str,
+    right: str,
+) -> dict[str, int]:
+    counts = {"missing": 0, "failed": 0, "unavailable": 0, "valid": 0}
+    for case in cases:
+        left_kind = _sample_kind(by.get((left, case["id"])))
+        right_kind = _sample_kind(by.get((right, case["id"])))
+        if "missing" in (left_kind, right_kind):
+            kind = "missing"
+        elif "unavailable" in (left_kind, right_kind):
+            kind = "unavailable"
+        elif "failed" in (left_kind, right_kind):
+            kind = "failed"
+        else:
+            kind = "valid"
+        counts[kind] += 1
+    return counts
+
+
 def weighted_rate(
     cases: list[dict[str, Any]],
     by: dict[tuple[str, str], dict[str, Any]],
@@ -93,7 +147,9 @@ def weighted_rate(
         weight = weights.get(case["family_id"], 0)
         if not weight:
             continue
-        row = by[(strategy, case["id"])]
+        row = by.get((strategy, case["id"]))
+        if not _valid_row(row):
+            continue
         denominator += weight
         numerator += weight * _selected(case, row, metric)
     return numerator / denominator if denominator else None
@@ -114,7 +170,9 @@ def weighted_counts(
         weight = weights.get(case["family_id"], 0)
         if not weight:
             continue
-        row = by[(strategy, case["id"])]
+        row = by.get((strategy, case["id"]))
+        if not _valid_row(row):
+            continue
         denominator += weight
         numerator += weight * _selected(case, row, metric)
     return numerator, denominator
@@ -141,6 +199,24 @@ def _percentile(values: list[float], quantile: float) -> float | None:
     return ordered[lower] * (1 - fraction) + ordered[upper] * fraction
 
 
+def _weighted_paired_counts(
+    pairs: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
+    metric: str,
+    weights: Counter[str],
+) -> tuple[int, int, int]:
+    left_numerator = 0
+    right_numerator = 0
+    denominator = 0
+    for case, left_row, right_row in pairs:
+        weight = weights.get(case["family_id"], 0)
+        if not weight:
+            continue
+        denominator += weight
+        left_numerator += weight * _selected(case, left_row, metric)
+        right_numerator += weight * _selected(case, right_row, metric)
+    return left_numerator, right_numerator, denominator
+
+
 def bootstrap_metric(
     cases: list[dict[str, Any]],
     by: dict[tuple[str, str], dict[str, Any]],
@@ -152,19 +228,32 @@ def bootstrap_metric(
     seed: int,
     weights_sequence: list[Counter[str]] | None = None,
 ) -> dict[str, Any]:
+    _validate_resamples(resamples)
+    valid_pairs = []
+    for case in cases:
+        left_row = by.get((left, case["id"]))
+        right_row = by.get((right, case["id"]))
+        if _valid_row(left_row) and _valid_row(right_row):
+            valid_pairs.append((case, left_row, right_row))
+    metric_pairs = [(case, left_row, right_row) for case, left_row, right_row in valid_pairs
+                    if _eligible(case, metric)]
+
     differences: list[float] = []
     skipped = 0
-    weights_sequence = weights_sequence or resample_family_weights(families, resamples, seed)
+    if weights_sequence is None:
+        weights_sequence = resample_family_weights(families, resamples, seed)
     for weights in weights_sequence:
-        left_rate = weighted_rate(cases, by, left, metric, weights)
-        right_rate = weighted_rate(cases, by, right, metric, weights)
-        if left_rate is None or right_rate is None:
+        left_numerator, right_numerator, denominator = _weighted_paired_counts(metric_pairs, metric, weights)
+        if not denominator:
             skipped += 1
             continue
+        left_rate = left_numerator / denominator
+        right_rate = right_numerator / denominator
         differences.append(left_rate - right_rate)
     all_weights = Counter({family: 1 for family in families})
-    left_rate = weighted_rate(cases, by, left, metric, all_weights)
-    right_rate = weighted_rate(cases, by, right, metric, all_weights)
+    left_numerator, right_numerator, denominator = _weighted_paired_counts(metric_pairs, metric, all_weights)
+    left_rate = left_numerator / denominator if denominator else None
+    right_rate = right_numerator / denominator if denominator else None
     return {
         "difference": left_rate - right_rate if left_rate is not None and right_rate is not None else None,
         "ci95_low": _percentile(differences, 0.025),
@@ -176,6 +265,13 @@ def bootstrap_metric(
         "seed": seed,
         "family_count": len(families),
         "case_count": len(cases),
+        "paired_case_count": len(valid_pairs),
+        "metric_case_count": len(metric_pairs),
+        "sample_counts": {
+            "left": sample_counts(cases, by, left),
+            "right": sample_counts(cases, by, right),
+            "paired": _paired_sample_counts(cases, by, left, right),
+        },
         "implementation": "scripts/bootstrap_semantic_metrics.py",
         "sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "shared_resampling_indices_across_strategies_and_metrics": True,
@@ -191,7 +287,12 @@ def load_inputs(dataset_path: Path, predictions_path: Path, split: str) -> tuple
         for line in predictions_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    by = {(row["strategy"], row["case"]["id"]): row for row in predictions}
+    by = {}
+    for row in predictions:
+        key = (row["strategy"], row["case"]["id"])
+        if key in by:
+            raise ValueError(f"duplicate prediction for strategy/case_id: {key!r}")
+        by[key] = row
     families = sorted({case["family_id"] for case in cases})
     return cases, by, families
 
@@ -214,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--resamples", type=int, default=5000)
     parser.add_argument("--seed", type=int, default=20261225)
     args = parser.parse_args(argv)
+    _validate_resamples(args.resamples)
     cases, by, families = load_inputs(args.dataset, args.predictions, args.split)
     weights_sequence = resample_family_weights(families, args.resamples, args.seed)
     results = {}
@@ -225,13 +327,19 @@ def main(argv: list[str] | None = None) -> int:
             )
     reference_intervals = {}
     all_weights = Counter({family: 1 for family in families})
-    for strategy in sorted({row["strategy"] for row in by.values()}):
+    pairs = parse_pairs(args.pairs)
+    strategies = sorted(
+        {row["strategy"] for row in by.values()}
+        | {strategy for pair in pairs for strategy in pair}
+    )
+    for strategy in strategies:
         numerator, denominator = weighted_counts(cases, by, strategy, "unsafe_downgrade_rate", all_weights)
         reference_intervals[strategy] = {
             "numerator": numerator,
             "denominator": denominator,
             "point_rate": numerator / denominator if denominator else None,
             "wilson_95": wilson_interval(numerator, denominator),
+            "sample_counts": sample_counts(cases, by, strategy),
             "wilson_assumption": "Independent Bernoulli trials; descriptive reference only because cases are family-correlated and synthetic.",
         }
     payload = {
@@ -245,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
             "family_count": len(families),
             "resamples": args.resamples,
             "seed": args.seed,
-            "pairs": parse_pairs(args.pairs),
+            "pairs": pairs,
             "metrics": list(METRICS),
             "shared_resampling_indices_across_strategies_and_metrics": True,
             "repeat_handling": "One prediction per case; technical repeats are not independent samples.",

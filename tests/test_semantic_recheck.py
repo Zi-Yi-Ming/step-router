@@ -313,7 +313,7 @@ class SemanticRecheckTests(unittest.TestCase):
             self.assertEqual(report["family_bootstrap"]["overall"]["results"][first_key]["family_count"], 3)
             weighted = recheck.bootstrap.weighted_rate(
                 tiny_cases(),
-                {(strategy, case["id"]): {"selected_model": model}
+                {(strategy, case["id"]): {"selected_model": model, "status": "ok"}
                  for strategy, models in {
                      "R2": [FLASH, STEP, FLASH, STEP], "R3": [FLASH, STEP, STEP, FLASH],
                  }.items() for case, model in zip(tiny_cases(), models)},

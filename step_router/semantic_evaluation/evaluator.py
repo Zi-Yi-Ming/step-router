@@ -304,6 +304,212 @@ def _strategy_config(strategies: list[str], hybrid_mode: str, threshold: float) 
     return {strategy: configs[strategy] for strategy in strategies}
 
 
+def _policy_mapping(value: Any, key: str, context: str) -> dict[str, Any]:
+    section = _require(value, key, context)
+    if not isinstance(section, dict):
+        raise EvaluationError(f"{context}.{key} must be an object")
+    return section
+
+
+def _policy_string(value: dict[str, Any], key: str, context: str) -> str:
+    return _nonempty_string(_require(value, key, context), f"{context}.{key}")
+
+
+def _validate_sha256(value: Any, context: str) -> str:
+    if (not isinstance(value, str) or len(value) != 64
+            or any(char not in "0123456789abcdef" for char in value)):
+        raise EvaluationError(f"{context}: expected a lowercase SHA-256 hex digest")
+    return value
+
+
+def _canonical_hash(value: Any) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _identity_equal(field: str, observed: Any, expected: Any) -> bool:
+    if field == "model_id" and isinstance(observed, str) and isinstance(expected, str):
+        return observed == expected or ("/" not in observed and observed == expected.rsplit("/", 1)[-1])
+    return observed == expected
+
+
+def _decision_state(case: dict[str, Any], input_view: str) -> Any:
+    if input_view == "request-json":
+        return {"messages": case.get("messages") or [], "tools": case.get("tools") or []}
+    if input_view != "current-user":
+        raise EvaluationError(f"frozen policy input_view is unsupported: {input_view!r}")
+    for message in reversed(case.get("messages") or []):
+        content = message.get("content")
+        if message.get("role") == "user" and isinstance(content, str) and content:
+            return content
+    raise EvaluationError(f"frozen policy case {case.get('id', '<unknown>')} has no non-empty user message")
+
+
+def _validate_strategy_policy(
+    policy: dict[str, Any],
+    selected_strategies: list[str],
+    hybrid_mode: str,
+    threshold: float,
+) -> None:
+    strategies = _policy_mapping(policy, "strategies", "frozen policy")
+    definitions = {
+        strategy: _policy_mapping(strategies, strategy, "frozen policy.strategies")
+        for strategy in selected_strategies
+    }
+    if "R0" in definitions and definitions["R0"].get("model") != "step-5":
+        raise EvaluationError("frozen policy R0 model mismatch")
+    if "R1" in definitions and definitions["R1"].get("model") != "step-3.7-flash":
+        raise EvaluationError("frozen policy R1 model mismatch")
+    if "R2" in definitions and definitions["R2"].get("approximation") is not False:
+        raise EvaluationError("frozen policy R2 approximation must be false")
+
+    if "R3" in definitions or "R4" in definitions:
+        r3 = _policy_mapping(strategies, "R3", "frozen policy.strategies")
+        mapping = _policy_mapping(r3, "mapping", "frozen policy.strategies.R3")
+        expected_mapping = {"easy": "step-3.7-flash", "medium": "step-5", "hard": "step-5"}
+        if mapping != expected_mapping:
+            raise EvaluationError("frozen policy R3 mapping mismatch")
+
+    if "R4" in definitions:
+        r4 = definitions["R4"]
+        mode = _policy_string(r4, "mode", "frozen policy.strategies.R4")
+        if mode != hybrid_mode:
+            raise EvaluationError("frozen policy R4 mode mismatch")
+        protected_fields = _require(r4, "protected_fields", "frozen policy.strategies.R4")
+        if protected_fields != ["explicit_model", "requires_history", "active_tool_loop"]:
+            raise EvaluationError("frozen policy R4 protected_fields mismatch")
+        threshold_used = r4.get("threshold_used")
+        if mode == "rule_simple_review":
+            try:
+                policy_threshold = validate_threshold(
+                    _require(r4, "confidence_threshold", "frozen policy.strategies.R4")
+                )
+            except EvaluationError as exc:
+                raise EvaluationError(f"frozen policy R4 threshold invalid: {exc}") from exc
+            if threshold_used is not True:
+                raise EvaluationError("frozen policy R4 threshold_used must be true for rule_simple_review")
+            if policy_threshold != threshold:
+                raise EvaluationError("frozen policy R4 threshold mismatch")
+        elif threshold_used is not False:
+            raise EvaluationError("frozen policy R4 threshold_used must be false for the selected mode")
+
+
+def _validate_frozen_policy(
+    policy: dict[str, Any],
+    *,
+    dataset: dict[str, Any],
+    dataset_sha256: str,
+    cases: list[dict[str, Any]],
+    decisions_path: str | Path | None,
+    decisions: dict[str, dict[str, Any]],
+    r2_results_path: str | Path | None,
+    native_results: dict[str, dict[str, Any]],
+    selected_strategies: list[str],
+    hybrid_mode: str,
+    threshold: float,
+) -> None:
+    case_by_id = {case["id"]: case for case in cases}
+    case_ids = set(case_by_id)
+    _policy_string(policy, "policy_revision", "frozen policy")
+    _policy_string(policy, "selection_split", "frozen policy")
+    dataset_policy = _policy_mapping(policy, "dataset", "frozen policy")
+    version = _policy_string(dataset_policy, "version", "frozen policy.dataset")
+    expected_hash = _validate_sha256(
+        _require(dataset_policy, "sha256", "frozen policy.dataset"), "frozen policy.dataset.sha256"
+    )
+    if version != dataset["dataset_version"]:
+        raise EvaluationError("frozen policy dataset version mismatch")
+    if expected_hash != dataset_sha256:
+        raise EvaluationError("frozen policy dataset sha256 mismatch")
+
+    _validate_strategy_policy(policy, selected_strategies, hybrid_mode, threshold)
+
+    if "R3" in selected_strategies or "R4" in selected_strategies:
+        if decisions_path is None:
+            raise EvaluationError("frozen policy decisions input is required for R3/R4")
+        missing_decisions = sorted(case_ids - set(decisions))
+        if missing_decisions:
+            raise EvaluationError(
+                f"frozen policy decisions identity is unverifiable: missing records {missing_decisions}"
+            )
+        selected_decisions = [decisions[case_id] for case_id in sorted(case_ids)]
+        if not selected_decisions:
+            raise EvaluationError("frozen policy decisions identity is unverifiable: no selected records")
+        model = _policy_mapping(policy, "model", "frozen policy")
+        expected_identity = {
+            "model_id": _policy_string(model, "id", "frozen policy.model"),
+            "revision": _policy_string(model, "revision", "frozen policy.model"),
+            "model_sha256": _validate_sha256(
+                _require(model, "model_sha256", "frozen policy.model"), "frozen policy.model.model_sha256"
+            ),
+        }
+        decision_policy = _policy_mapping(policy, "decision", "frozen policy")
+        input_view = _policy_string(decision_policy, "input_view", "frozen policy.decision")
+        if input_view not in {"current-user", "request-json"}:
+            raise EvaluationError("frozen policy decision input_view is unsupported")
+        instructions = _policy_string(decision_policy, "instructions", "frozen policy.decision")
+        criteria = _policy_mapping(decision_policy, "criteria", "frozen policy.decision")
+        if set(criteria) != set(DIFFICULTIES) or any(
+            not isinstance(value, str) or not value.strip() for value in criteria.values()
+        ):
+            raise EvaluationError("frozen policy decision criteria mismatch")
+        question = {"type": "choice", "instructions": instructions, "criteria": criteria}
+        prompt_sha256 = _validate_sha256(
+            _require(decision_policy, "prompt_sha256", "frozen policy.decision"),
+            "frozen policy.decision.prompt_sha256",
+        )
+        if prompt_sha256 != _canonical_hash({"question": question}):
+            raise EvaluationError("frozen policy decision prompt_sha256 mismatch")
+        expected_decision = {
+            "question_profile": _policy_string(
+                decision_policy, "question_profile", "frozen policy.decision"
+            ),
+            "input_view": input_view,
+        }
+        for key in ("class_order", "confidence_definition"):
+            if key in decision_policy:
+                expected_decision[key] = decision_policy[key]
+        for record in selected_decisions:
+            case_id = record.get("id", "<unknown>")
+            for key, expected in {**expected_identity, **expected_decision}.items():
+                actual = record.get(key)
+                if actual is None:
+                    raise EvaluationError(
+                        f"frozen policy decision {case_id}: missing {key}; identity is unverifiable"
+                    )
+                if not _identity_equal(key, actual, expected):
+                    raise EvaluationError(f"frozen policy decision {case_id}: {key} mismatch")
+            case = case_by_id[case_id]
+            state = _decision_state(case, input_view)
+            expected_prompt_hashes = {
+                _canonical_hash({
+                    "state": state,
+                    "questions": {"complexity": question},
+                    "options": {"return_meta": True},
+                }),
+                _canonical_hash({"state": state, "questions": {"complexity": question}}),
+            }
+            actual_prompt_hash = record.get("prompt_hash")
+            if actual_prompt_hash is None:
+                raise EvaluationError(
+                    f"frozen policy decision {case_id}: missing prompt_hash; identity is unverifiable"
+                )
+            if actual_prompt_hash not in expected_prompt_hashes:
+                raise EvaluationError(f"frozen policy decision {case_id}: prompt_hash mismatch")
+
+    needs_native = "R2" in selected_strategies or (
+        "R4" in selected_strategies and hybrid_mode == "rule_simple_review"
+    )
+    if needs_native:
+        if r2_results_path is None:
+            raise EvaluationError("frozen policy r2_results input is required for the selected strategies")
+        missing_native = sorted(case_ids - set(native_results))
+        if missing_native:
+            raise EvaluationError(
+                f"frozen policy r2_results are unverifiable: missing records {missing_native}"
+            )
+
+
 def _write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -476,6 +682,23 @@ def run_evaluation(
     cases = select_cases(source_dataset, split)
     selected_dataset = dict(source_dataset)
     selected_dataset["cases"] = cases
+    dataset_sha256 = file_hash(dataset_path)
+    if dataset_sha256 is None:
+        raise EvaluationError("dataset sha256 is unavailable")
+
+    requested = list(strategies)
+    if any(strategy not in STRATEGIES for strategy in requested):
+        raise EvaluationError("strategies contains an unknown strategy")
+    selected_strategies = [strategy for strategy in STRATEGIES if strategy in requested]
+
+    policy = None
+    if policy_path is not None:
+        try:
+            policy = json.loads(Path(policy_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EvaluationError(f"cannot read policy {policy_path}: {exc}") from exc
+        if not isinstance(policy, dict):
+            raise EvaluationError("policy must be a JSON object")
 
     decisions: dict[str, dict[str, Any]] = {}
     native_results: dict[str, dict[str, Any]] = {}
@@ -487,6 +710,21 @@ def run_evaluation(
         native_results, failures = load_jsonl(r2_results_path, "r2_results")
         input_failures.extend(failures)
 
+    if policy is not None:
+        _validate_frozen_policy(
+            policy,
+            dataset=source_dataset,
+            dataset_sha256=dataset_sha256,
+            cases=cases,
+            decisions_path=decisions_path,
+            decisions=decisions,
+            r2_results_path=r2_results_path,
+            native_results=native_results,
+            selected_strategies=selected_strategies,
+            hybrid_mode=hybrid_mode,
+            threshold=threshold,
+        )
+
     result = evaluate(
         selected_dataset,
         decisions=decisions,
@@ -497,11 +735,10 @@ def run_evaluation(
         seed=seed,
     )
     result["input_failures"] = input_failures + result["input_failures"]
-    selected_strategies = [strategy for strategy in STRATEGIES if strategy in strategies]
 
     dataset_info = {
         "path": str(dataset_path),
-        "sha256": file_hash(dataset_path),
+        "sha256": dataset_sha256,
         "schema_version": source_dataset["schema_version"],
         "dataset_version": source_dataset["dataset_version"],
         "source": source_dataset["source"],
@@ -527,14 +764,24 @@ def run_evaluation(
         "run_id": run_id,
         "policy": str(policy_path) if policy_path is not None else None,
     }
-    policy = None
-    if policy_path is not None:
-        try:
-            policy = json.loads(Path(policy_path).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise EvaluationError(f"cannot read policy {policy_path}: {exc}") from exc
-        if not isinstance(policy, dict):
-            raise EvaluationError("policy must be a JSON object")
+    evaluation_mode = "frozen_policy" if policy is not None else "exploratory"
+    policy_info = {
+        "path": str(policy_path) if policy_path is not None else None,
+        "sha256": file_hash(policy_path),
+        "policy_revision": policy.get("policy_revision") if policy else None,
+        "validation": "verified" if policy is not None else "not_requested",
+    }
+    tuning = {
+        "selection_split": policy.get("selection_split") if policy else None,
+        "frozen_from_recorded_args": policy is not None,
+        "test_set_tuning_performed": None,
+        "note": (
+            "Frozen policy validated against dataset, strategy arguments, and supplied observation identity. "
+            "The evaluator does not assert whether test-set tuning occurred."
+            if policy is not None else
+            "Exploratory evaluation; no frozen-policy validation was requested."
+        ),
+    }
     skips: list[dict[str, Any]] = []
     if decisions_path is not None and result["missing_records"]["decisions"]:
         skips.append({
@@ -559,6 +806,7 @@ def run_evaluation(
         return {
             "dry_run": True,
             "run_id": run_id,
+            "evaluation_mode": evaluation_mode,
             "dataset": dataset_info,
             "args": args,
             "strategy_config": _strategy_config(selected_strategies, hybrid_mode, threshold),
@@ -568,11 +816,8 @@ def run_evaluation(
                 "r2_results": file_hash(r2_results_path),
                 "policy": file_hash(policy_path),
             },
-            "policy": {
-                "path": str(policy_path) if policy_path is not None else None,
-                "sha256": file_hash(policy_path),
-                "policy_revision": policy.get("policy_revision") if policy else None,
-            },
+            "policy": policy_info,
+            "tuning": tuning,
             "status_counts": {
                 strategy: result["metrics"]["strategies"][strategy]["status_counts"]
                 for strategy in selected_strategies
@@ -587,6 +832,7 @@ def run_evaluation(
         "schema_version": "1.0",
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "run_id": run_id,
+        "evaluation_mode": evaluation_mode,
         "git_sha": _git_sha(),
         "dataset": dataset_info,
         "args": args,
@@ -598,21 +844,12 @@ def run_evaluation(
             "r2_results": file_hash(r2_results_path),
             "policy": file_hash(policy_path),
         },
-        "policy": {
-            "path": str(policy_path) if policy_path is not None else None,
-            "sha256": file_hash(policy_path),
-            "policy_revision": policy.get("policy_revision") if policy else None,
-        },
+        "policy": policy_info,
         "runtime": _runtime_versions(),
         "failures": result["input_failures"],
         "skips": skips,
         "missing_records": result["missing_records"],
-        "tuning": {
-            "selection_split": "development",
-            "frozen_from_recorded_args": True,
-            "test_set_tuning_performed": False,
-            "note": "Hybrid mode and threshold must be selected/frozen on development data only.",
-        },
+        "tuning": tuning,
         "provenance": {
             "native_integration": False,
             "data_kind": "offline_composition_of_supplied_observations",
