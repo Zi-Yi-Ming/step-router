@@ -6,7 +6,7 @@
 
 Step Router 是一个独立研究原型。它可以在本地模拟路由策略，也可以直连 Step Plan 或通过 [vLLM Semantic Router](https://github.com/vllm-project/semantic-router) 的静态入口回放实验。本项目与阶跃星辰的同名服务没有隶属关系。
 
-**研究进度**　A–G 实验策略使用预设难度和历史前缀估计值；原生 `step-router` 使用确定性路由规则。仓库尚未发布真实模型的对比结论。
+**研究进度**　A–G 实验策略使用预设难度和历史前缀估计值；原生 `step-router` 使用确定性路由规则。真实 Coding Agent 任务质量和生产收益尚未验证。
 
 ## 原生动态路由
 
@@ -36,6 +36,14 @@ Model: step-router
 原生路由目前仅通过 mock 协议和集成测试验证。真实 Step Plan 响应、真实 Coding Agent 会话、缓存感知的在线路由和自动 reasoning-effort 调度尚未验证。
 
 入口、规则、请求示例、响应头、验证方法和限制见[原生动态路由](docs/native-routing.md)。
+
+## 语义路由评测
+
+Phase 4C-1 使用 120 条 synthetic Coding Agent 请求评测 Kai 0.6B，按 40 条 Development / 80 条 Held-out Test 划分。原生实验采用 vLLM Semantic Router v0.5.0 的 `model_runtime` deployment，附着到外部 `vllm-srun 0.2.0` runtime，模型以 CPU FP32 运行，上游为本地 Mock Step Plan backend；没有调用真实 API。
+
+相对当前规则，Kai 将 easy Flash-only 的过度路由从 19/26 降到 3/26，但严格 Step 5-only 降级从 0/22 升至离线 R3 的 5/22、原生语义路由的 4/22。CPU 上语义路径的配对端到端额外延迟 P50 为 348.7 ms、P95 为 449.1 ms，冷启动 31.7 s，峰值工作集约 4.0 GiB。这些 synthetic 结果不能证明真实 Coding Agent 成功率提升或真实 API 费用节省，生产路由也未修改。
+
+实验使用 [config/semantic-routing-evaluation.yaml](config/semantic-routing-evaluation.yaml)，不是生产配置 [config/router.yaml](config/router.yaml)。总体 80 例与 automatic-only 76 例对照、归因、限制和复现边界见[语义路由评测报告](docs/semantic-routing-evaluation.md)。
 
 ## 一分钟上手
 

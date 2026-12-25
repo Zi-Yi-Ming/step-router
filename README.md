@@ -6,7 +6,7 @@ English · [简体中文](README.zh-CN.md) · [Runtime](docs/runtime.md) · [Exp
 
 Step Router is a research prototype for comparing Step 5 and Step 3.7 Flash on multi-turn workloads. Replay the same task sequence, inspect which model each policy selects, and compare prefix reuse, latency and estimated cost. Run locally, call Step Plan directly, or route through [vLLM Semantic Router](https://github.com/vllm-project/semantic-router).
 
-This project is independent of StepFun’s hosted service. The A–G experiment policies use preset difficulty scores and prefix estimates; native `step-router` instead uses deterministic routing rules. Live performance and task quality remain unverified.
+This project is independent of StepFun’s hosted service. The A–G experiment policies use preset difficulty scores and prefix estimates; native `step-router` instead uses deterministic routing rules. Live Coding Agent task quality and production benefits remain unverified.
 
 ## Native dynamic routing
 
@@ -36,6 +36,14 @@ The baseline sends requests matching narrow translation, extraction, formatting,
 Native routing has been checked with mock protocol and integration tests only. Real Step Plan responses, real Coding Agent sessions, cache-aware online routing, and automatic reasoning-effort scheduling remain unverified.
 
 See [native routing](docs/native-routing.md) for rules, request examples, response headers, validation, and current limitations.
+
+## Semantic Routing Evaluation
+
+Phase 4C-1 evaluated Kai 0.6B on 120 synthetic Coding Agent requests split into 40 development and 80 held-out test cases. The native experiment used vLLM Semantic Router v0.5.0 with a `model_runtime` deployment attached to an external `vllm-srun 0.2.0` runtime, Kai CPU FP32, and a local Mock Step Plan backend; it made no real API calls.
+
+Kai reduced easy Flash-only over-routing from 19/26 under the current rules to 3/26, but strict Step 5-only downgrades rose from 0/22 to 5/22 for offline R3 and 4/22 for native semantic routing. The semantic path added a paired end-to-end P50 of 348.7 ms and P95 of 449.1 ms on CPU, with a 31.7 s cold start and about 4.0 GiB peak working set. These synthetic results do not establish real Coding Agent success gains or API cost savings, and production routing remains unchanged.
+
+The experiment uses [config/semantic-routing-evaluation.yaml](config/semantic-routing-evaluation.yaml), not the production [config/router.yaml](config/router.yaml). See the [Semantic Routing Evaluation report](docs/semantic-routing-evaluation.md) for both the overall 80-case and automatic-only 76-case comparisons, attribution, limitations, and reproduction boundaries.
 
 ## Run the demo
 

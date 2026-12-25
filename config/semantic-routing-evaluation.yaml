@@ -1,0 +1,296 @@
+version: v0.5
+
+listeners:
+  - name: http-8899
+    address: 127.0.0.1
+    port: 8899
+    timeout: 120s
+
+global:
+  model_catalog:
+    deployments:
+      decision-kai:
+        provider: model_runtime
+        artifact: vllm-sr/Decision-2.0-Kai-0.6B
+        endpoint: http://host.docker.internal:18100
+        model: Decision-2.0-Kai-0.6B
+        timeout_ms: 5000
+        routing_view:
+          max_tokens: 8192
+          head_share: 0.25
+
+providers:
+  defaults:
+    model: step5
+  models:
+    - name: step5
+      provider_model_id: "__STEP5_MODEL_ID__"
+      api_format: openai
+      capabilities: [chat]
+      backend_refs:
+        - name: step-plan-step5
+          provider: openai-compatible
+          endpoint: "__STEP_PLAN_BASE_URL__"
+          protocol: "__STEP_PLAN_PROTOCOL__"
+          weight: 100
+          auth:
+            api_key_env: STEP_PLAN_API_KEY
+
+    - name: step37-flash
+      provider_model_id: "__STEP37_FLASH_MODEL_ID__"
+      api_format: openai
+      capabilities: [chat]
+      backend_refs:
+        - name: step-plan-step37-flash
+          provider: openai-compatible
+          endpoint: "__STEP_PLAN_BASE_URL__"
+          protocol: "__STEP_PLAN_PROTOCOL__"
+          weight: 100
+          auth:
+            api_key_env: STEP_PLAN_API_KEY
+
+entrypoints:
+  - model_names: [step-router-v2, vllm-sr/auto, stepthesis/step5]
+    recipe: default
+    default: true
+  - model_names: [stepthesis/step37-flash]
+    recipe: flash-baseline
+  - model_names: [step-router]
+    recipe: native-routing
+  - model_names: [step-router-semantic]
+    recipe: semantic-experiment
+  - model_names: [step-5-explicit]
+    recipe: default
+  - model_names: [step-3.7-flash-explicit]
+    recipe: flash-baseline
+
+recipes:
+  - name: native-routing
+    signals:
+      keywords:
+        - name: step5-complex
+          description: Complex coding, reasoning, review, or planning requests.
+          operator: OR
+          keywords:
+            - architecture
+            - refactor
+            - cross-file
+            - root cause
+            - race condition
+            - concurrency
+            - deadlock
+            - data consistency
+            - code review
+            - multi-step
+            - complex reasoning
+            - 架构
+            - 重构
+            - 跨文件
+            - 根因
+            - 并发
+            - 竞态
+            - 死锁
+            - 数据一致性
+            - 代码审查
+            - 审查
+            - 多步骤
+            - 复杂推理
+        - name: step5-history
+          description: Requests that explicitly depend on earlier conversation context.
+          operator: OR
+          keywords:
+            - continue
+            - try again
+            - previous plan
+            - earlier discussion
+            - as discussed
+            - 继续
+            - 接着
+            - 之前的
+            - 前面的
+            - 按之前
+        - name: flash-simple
+          description: Narrow, independent, low-risk text operations.
+          operator: OR
+          keywords:
+            - translate
+            - translation
+            - extract
+            - convert
+            - format
+            - rewrite
+            - summarize
+            - 翻译
+            - 提取
+            - 转换为 json
+            - 格式化为 json
+            - 改写这句话
+            - 总结这段
+      conversation:
+        - name: active-tool-loop
+          description: The request is continuing an active tool loop.
+          feature:
+            type: exists
+            source:
+              type: active_tool_loop
+      context:
+        - name: long-context
+          description: Long requests that may depend on retained history.
+          min_tokens: 16K
+    decisions:
+      - name: step5-complex
+        description: Prefer Step 5 for complex coding and reasoning work.
+        priority: 400
+        rules:
+          type: keyword
+          name: step5-complex
+        modelRefs:
+          - model: step5
+        algorithm:
+          type: static
+          minimum_candidates: 1
+
+      - name: step5-long-history
+        description: Prefer Step 5 when a long request explicitly continues earlier context.
+        priority: 350
+        rules:
+          operator: AND
+          conditions:
+            - type: keyword
+              name: step5-history
+            - type: context
+              name: long-context
+        modelRefs:
+          - model: step5
+        algorithm:
+          type: static
+          minimum_candidates: 1
+
+      - name: step5-history
+        description: Prefer Step 5 for short continuation and retry requests.
+        priority: 300
+        rules:
+          type: keyword
+          name: step5-history
+        modelRefs:
+          - model: step5
+        algorithm:
+          type: static
+          minimum_candidates: 1
+
+      - name: step5-tool-loop
+        description: Conservatively keep active tool loops on Step 5.
+        priority: 320
+        rules:
+          type: conversation
+          name: active-tool-loop
+        modelRefs:
+          - model: step5
+        algorithm:
+          type: static
+          minimum_candidates: 1
+
+      - name: flash-simple
+        description: Use Flash only for narrow, independent text operations.
+        priority: 200
+        rules:
+          type: keyword
+          name: flash-simple
+        modelRefs:
+          - model: step37-flash
+        algorithm:
+          type: static
+          minimum_candidates: 1
+
+      - name: step5-default
+        description: Default to Step 5 when no narrow simple rule matches.
+        priority: 100
+        rules:
+          operator: AND
+          conditions: []
+        modelRefs:
+          - model: step5
+        algorithm:
+          type: static
+          minimum_candidates: 1
+
+  - name: semantic-experiment
+    model_bindings:
+      complexity: decision-kai
+    signals:
+      complexity:
+        - name: difficulty
+          description: How difficult is this request to answer well?
+          timeout_ms: 5000
+    decisions:
+      - name: step5-hard
+        description: Hard requests keep the capability floor.
+        priority: 400
+        rules:
+          operator: AND
+          on_unknown: no_match
+          conditions:
+            - type: complexity
+              name: difficulty
+              label: hard
+        modelRefs:
+          - model: step5
+        algorithm:
+          type: static
+          minimum_candidates: 1
+
+      - name: flash-easy
+        description: Only model-selected easy requests may use Flash.
+        priority: 200
+        rules:
+          operator: AND
+          on_unknown: no_match
+          conditions:
+            - type: complexity
+              name: difficulty
+              label: easy
+        modelRefs:
+          - model: step37-flash
+        algorithm:
+          type: static
+          minimum_candidates: 1
+
+      - name: step5-default
+        description: Medium, unknown, and every unclassified request stay on Step 5.
+        priority: 100
+        rules:
+          operator: AND
+          conditions: []
+        modelRefs:
+          - model: step5
+        algorithm:
+          type: static
+          minimum_candidates: 1
+
+  - name: default
+    decisions:
+      - name: step5-static
+        description: Fixed Step 5 baseline for connectivity and cache experiments.
+        priority: 100
+        rules:
+          operator: AND
+          conditions: []
+        modelRefs:
+          - model: step5
+        algorithm:
+          type: static
+          minimum_candidates: 1
+
+  - name: flash-baseline
+    decisions:
+      - name: flash-static
+        description: Fixed Step 3.7 Flash baseline for connectivity and cache experiments.
+        priority: 100
+        rules:
+          operator: AND
+          conditions: []
+        modelRefs:
+          - model: step37-flash
+        algorithm:
+          type: static
+          minimum_candidates: 1

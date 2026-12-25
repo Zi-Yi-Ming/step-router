@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "dataset_version": "semantic-routing-synthetic-v1",
+  "source": "synthetic",
+  "seed": 20261225,
+  "case_count": 120,
+  "split_counts": {
+    "development": 40,
+    "test": 80
+  },
+  "difficulty_counts": {
+    "easy": 40,
+    "medium": 40,
+    "hard": 40
+  },
+  "language_counts": {
+    "zh": 43,
+    "en": 48,
+    "mixed": 29
+  },
+  "category_counts": {
+    "text": 22,
+    "coding": 22,
+    "reasoning": 22,
+    "debugging": 18,
+    "tool_calling": 19,
+    "history": 17
+  },
+  "family_count": 60,
+  "protection_rule_counts": {
+    "explicit_model": 8,
+    "requires_history": 12,
+    "active_tool_loop": 12,
+    "long_context": 8
+  },
+  "acceptable_model_set_counts": {
+    "step-3.7-flash_only": 46,
+    "step-5_only": 36,
+    "both": 38
+  },
+  "sha256": {
+    "cases.json": "e8fb09100fe02f4b40266e1a0b8e6c520b361be44e15702ee96ce304379a87d7",
+    "schema.json": "7ca60b496a872a7cee0991489cf2d4002910e63e8fcbf86cd049d717b7da81e1"
+  },
+  "labeling_policy": {
+    "preferred_model": "A synthetic policy tie-breaker, not ground-truth quality.",
+    "acceptable_models": "The non-empty subset of step-5 and step-3.7-flash considered policy-acceptable; preferred_model is always included.",
+    "medium_policy": "38 of 40 medium cases accept both models; two medium cases deliberately retain a single-model acceptance set.",
+    "difficulty_basis": "Semantic operation complexity, constraints, dependencies, ambiguity, and risk—not prompt length, fixed keywords, or language.",
+    "contrastive_families": "Each family has two cases with related vocabulary and one split; no family crosses development and test.",
+    "explicit_model": "A protection-rule override for eight cases, separate from normal classification labels.",
+    "confidence": "label_confidence records confidence in the synthetic policy reference, not measured model performance."
+  },
+  "label_statement": "Labels are synthetic policy references, not verified real-model optima."
+}

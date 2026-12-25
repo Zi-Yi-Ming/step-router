@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "policy_revision": "phase-4c-1-v1.1",
+  "frozen_at": "2026-12-25",
+  "selection_split": "development",
+  "test_set_touched_before_freeze": false,
+  "dataset": {
+    "path": "tests/fixtures/semantic_routing/cases.json",
+    "version": "semantic-routing-synthetic-v1",
+    "sha256": "e8fb09100fe02f4b40266e1a0b8e6c520b361be44e15702ee96ce304379a87d7",
+    "development_cases": 40,
+    "test_cases": 80,
+    "families": 60,
+    "source": "synthetic"
+  },
+  "model": {
+    "id": "vllm-sr/Decision-2.0-Kai-0.6B",
+    "revision": "cd49ea3813fd8ba0928a9a23ef6c9a0f2f0cd764",
+    "model_sha256": "bb806f31a14d4532a1b5e00984442128f47f46cbbc68e57e7623327c81cfb983",
+    "manifest_sha256": "ca7bf2cff1494a5bfc51f4271f52557da0f3ce3b6f0f6e7a2b4118cb4965e92e",
+    "runtime": "vllm-srun 0.2.0",
+    "runtime_image": "ghcr.io/vllm-project/semantic-router/vllm-sr:v0.5.0",
+    "device": "cpu",
+    "dtype": "float32",
+    "threads": 8,
+    "trust_remote_code": false
+  },
+  "decision": {
+    "question_profile": "upstream-canonical",
+    "instructions": "How difficult is this request to answer well?",
+    "criteria": {
+      "easy": "straightforward retrieval, rewriting or formatting",
+      "medium": "several steps of reasoning or a moderate amount of code or analysis",
+      "hard": "advanced multi-step reasoning or specialized expertise"
+    },
+    "class_order": ["easy", "medium", "hard"],
+    "input_view": "current-user",
+    "truncation_policy": "Router native routing view: head_share=0.25, max_tokens=8192; standalone srun rejects over-budget input",
+    "confidence_definition": "choice_margin_normalized",
+    "prompt_sha256": "51f81ec29dc445835f3c0b6fcfd071bc5fc1411777b9edcd6967d9b0f168afc9"
+  },
+  "metric_definitions": {
+    "unsafe_downgrade": "User-requested metric: among preferred_model=step-5 cases, fraction routed to Flash. This includes both-acceptable cases and is not a strict unacceptable-downgrade metric.",
+    "flash_unacceptable_downgrade": "Strict safety metric: among cases where Flash is not in acceptable_models, fraction routed to Flash.",
+    "over_routing_flash_only_easy": "Among easy cases acceptable only for Flash, fraction routed to Step 5.",
+    "over_routing_flash_only_acceptable": "Among all cases acceptable only for Flash, fraction routed to Step 5."
+  },
+  "strategies": {
+    "R0": {"kind": "fixed", "model": "step-5"},
+    "R1": {"kind": "fixed", "model": "step-3.7-flash"},
+    "R2": {"kind": "native_rule_observation", "approximation": false},
+    "R3": {
+      "kind": "semantic_mapping",
+      "mapping": {"easy": "step-3.7-flash", "medium": "step-5", "hard": "step-5"},
+      "fallback": "step-5"
+    },
+    "R4": {
+      "kind": "offline_hybrid_composition",
+      "mode": "protect_only",
+      "confidence_threshold": 0.5,
+      "threshold_used": false,
+      "protected_fields": ["explicit_model", "requires_history", "active_tool_loop"],
+      "protection_action": "explicit model when supplied, otherwise step-5",
+      "unprotected_action": "R3 semantic mapping",
+      "native_router_integrated": false
+    }
+  },
+  "native_router_experiment": {
+    "config": "config/semantic-routing-evaluation.yaml",
+    "config_sha256": "f740b0ada08a16fb764940b7efeecadb96d7f557647fb98f7cfeb897c19613ad",
+    "entrypoint": "step-router-semantic",
+    "deployment": "decision-kai",
+    "attachment": "model_runtime endpoint http://host.docker.internal:18100",
+    "default_primary_used": false,
+    "development_requests": 40,
+    "development_successes": 40,
+    "offline_R3_agreement_on_automatic_cases": "38/38; two additional explicit cases bypassed the semantic entrypoint"
+  },
+  "development_selection": {
+    "R2": {"preferred_agreement": 0.575, "acceptable_rate": 0.775, "step5_preferred_to_flash": 0.15, "flash_unacceptable_downgrade": 0.07142857142857142},
+    "R3": {"preferred_agreement": 0.65, "acceptable_rate": 0.85, "step5_preferred_to_flash": 0.35, "flash_unacceptable_downgrade": 0.21428571428571427, "difficulty_accuracy": 0.475, "macro_f1": 0.4323529411764706},
+    "R4": {"preferred_agreement": 0.675, "acceptable_rate": 0.85, "step5_preferred_to_flash": 0.2, "flash_unacceptable_downgrade": 0.14285714285714285},
+    "rejected": {
+      "custom_bilingual_question": "Development-only exploratory prompt; not carried into frozen test because final phase prioritizes upstream canonical behavior.",
+      "rule_simple_review": "Lower preferred agreement and acceptable rate than protect_only on Development; higher over-routing at useful confidence thresholds."
+    }
+  },
+  "reproducibility": {
+    "seed": 20261225,
+    "warmup_requests": 3,
+    "performance_repeats_for_test": 3,
+    "fixed_mock_backend": true,
+    "real_step_plan_calls": 0,
+    "production_router_modified": false
+  }
+}
