@@ -6,13 +6,43 @@
 
 Step Router 是一个独立研究原型。它可以在本地模拟路由策略，也可以直连 Step Plan 或通过 [vLLM Semantic Router](https://github.com/vllm-project/semantic-router) 的静态入口回放实验。本项目与阶跃星辰的同名服务没有隶属关系。
 
-**研究进度**　当前策略使用预设难度和历史前缀估计值。仓库尚未发布真实模型的对比结论。
+**研究进度**　A–G 实验策略使用预设难度和历史前缀估计值；原生 `step-router` 使用确定性路由规则。仓库尚未发布真实模型的对比结论。
+
+## 原生动态路由
+
+Step Router 现已提供基于 vLLM Semantic Router v0.5.0 的原生 `step-router` 入口。Semantic Router 使用 Keyword、Conversation 和 Context 规则，在转发前选择 `step-5` 或 `step-3.7-flash`。Python 不参与在线选模。
+
+前置依赖：Python 3.12、PyYAML（`python -m pip install -r requirements.txt`）、vLLM Semantic Router v0.5.0 CLI（位于 `PATH`、仓库本地虚拟环境，或由 `VLLM_SR_BIN` 指定），以及可用的 Docker daemon。继续前请先阅读[运行说明](docs/runtime.md)。
+
+```bash
+export STEP_PLAN_API_KEY=...
+python -m step_router router validate
+python -m step_router router start
+```
+
+OpenAI 兼容客户端配置：
+
+```text
+Base URL: http://localhost:8899/v1
+Model: step-router
+```
+
+需要固定模型时使用 `step-5-explicit` 或 `step-3.7-flash-explicit`。由于 Semantic Router v0.5.0 禁止 entrypoint 与 backend model ID 同名，`step-5` 和 `step-3.7-flash` 保留为 Provider model ID。
+
+自动入口 `step-router` 仅支持客户端 `reasoning_effort` 取值 `low`、`medium` 和 `high`。`xhigh` 或 `max` 请使用 `step-5-explicit`；路由器会原样透传该值，不会自动截断或改写。
+
+当前 baseline 将命中狭窄翻译、提取、格式转换、改写和摘要规则的请求路由到 Flash；命中复杂编程、审查、规划、续写和活跃工具循环规则的请求路由到 Step 5；未命中规则时默认 Step 5。这是可解释的规则路由，不是训练得到的语义分类器。
+
+原生路由目前仅通过 mock 协议和集成测试验证。真实 Step Plan 响应、真实 Coding Agent 会话、缓存感知的在线路由和自动 reasoning-effort 调度尚未验证。
+
+入口、规则、请求示例、响应头、验证方法和限制见[原生动态路由](docs/native-routing.md)。
 
 ## 一分钟上手
 
-Python 3.10+，仅使用标准库。在仓库根目录运行以下命令。无需 Key、Docker 或安装依赖。
+Python 3.12。演示和决策命令仅使用标准库；运行测试前需安装声明依赖。无需 Key 或 Docker。
 
 ```bash
+python -m pip install -r requirements.txt
 python -m step_router demo
 python -m step_router decide --complexity 0.2 --prompt 31000 --step-cached 30000 --output 32
 python -m unittest discover -s tests -v
@@ -50,7 +80,7 @@ python -m step_router report path/to/cache-experiment.jsonl
 
 ## 本地网关
 
-运行 `python -m step_router cache --mock --context-tokens 8192` 可以离线检查实验流程。两个模型入口均使用静态配置，`step-router-v2` 默认指向 Step 5。E、F 及显式启用的 G 组动态选择由 Python 实验程序完成。
+运行 `python -m step_router cache --mock --context-tokens 8192` 可以离线检查实验流程。该 Python Mock 默认覆盖 A–D（单次重复 16 个请求）；使用 `--groups A,B,C,D,E,F,G` 可覆盖全部七组（28 个请求）。Docker 设置使用 vLLM Semantic Router v0.5.0。`step-router` 是新的原生动态入口；原有别名仍为静态入口，`step-router-v2` 仍固定 Step 5。独立的实验引擎在 live 或 mock 的 E/F/G 运行中仍由 Python 选模，但它不属于原生网关数据路径。
 
 请先阅读[运行说明](docs/runtime.md)。配置凭据后，`cache` 需要指定 `--dry-run` 或 `--mock` 才能离线使用，`verify` 需要指定 `--check-only`。
 
@@ -72,6 +102,8 @@ python -m step_router probe --target router --size-k 8 --policies
 - 不跟随重定向，不自动重试，首次失败即停止，保留已完成的逐轮记录。禁止提交 .env、原始凭据及真实响应日志。
 
 ## 实验设计
+
+下表 A–G 组属于实验 runner：E 使用每轮预设难度，F 增加前缀成本估计，G 增加一步缓存前瞻。它们与原生 `step-router` 相互独立；后者使用确定性 Keyword、Conversation 和 Context 规则，Python 不参与在线选模。
 
 | 组别 | 策略 | 四轮轨迹 |
 | --- | --- | --- |
