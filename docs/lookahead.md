@@ -94,19 +94,24 @@ The capability floor is unchanged: complexity `>= 0.7` always selects Step 5. G 
 
 These values are hypotheses. They must not be presented as measured Step Plan parameters.
 
+All probability and floating-point parameters are checked with `math.isfinite`. NaN, Infinity, negative weights, and negative savings thresholds are rejected before a run; JSON output is emitted with `allow_nan=False`.
+
 ## Historical replay
 
-The replay script separates three data kinds:
+The replay script keeps provenance explicit:
 
-- `historical_observed`: actual provider usage repriced with the current public rate table.
-- `historical_counterfactual_output_32`: actual prompt/cache values with only the third-turn output length replaced by 32.
-- `historical_policy_replay_estimate`: F/G decisions replayed on recorded pre-decision input estimates.
+- `successful_observed`: successful provider usage repriced with the current public rate table; eligible for policy metrics.
+- `failed_observed`: failed provider request; actual consumption may be retained when usage exists, but it is not eligible for successful policy metrics.
+- `mock`: local fixture data; never labeled as provider observation.
+- `counterfactual_estimate`: either the third-turn output-32 estimate or an F/G policy replay.
+- `simulated`: pure grid data, never pooled with historical observations.
 
 State updates follow the production order:
 
 1. Decide using the current pre-decision estimate and prior state.
-2. If the replayed model matches the historical actual model, update that model's prefix state with the real `prompt_tokens`.
-3. If the policy has diverged, do not use another model's actual usage as counterfactual evidence. Update with the recorded input estimate and mark `state_update_source=estimated`.
+2. If the replayed model matches the historical actual model and the request has usable successful usage, update that model's prefix state with the real `prompt_tokens`. Mock fixtures are marked `mock`; failed or missing usage is not promoted to observed state.
+3. If the policy diverges, do not use another model's actual usage as counterfactual evidence. Fixed-history replay adds only the recorded independent input increment; model-generated history is marked `unavailable` after divergence because the alternate assistant text cannot be reconstructed.
+4. F and G keep independent divergence flags and prompt estimates. State is isolated by `run_id`, `group`, and `repeat`; a mismatched `prefix_id` makes the sequence unavailable.
 
 A regression test runs the production F engine and the historical replay on the same generated trajectory, requiring identical decisions before divergence.
 
@@ -116,11 +121,13 @@ For Phase 2B after this correction:
 - F on A: `S,S,F,S`, diverging only at A3.
 - G on C and A: `S,F,F,S` under the default assumptions.
 
+The A-group F replay diverges at A3. A4 therefore uses the fixed-history independent increment rather than the original A3 usage-derived estimate.
+
 These are counterfactual policy replays, not measured G runs.
 
 ## Offline grid
 
-`scripts/compare_lookahead.py grid` compares A, B, E, F, and G over:
+`scripts/compare_lookahead.py grid` compares A, B, E, F, G, and G0 over:
 
 - context: 2K, 8K, 16K, 32K, 64K;
 - per-turn growth: 0, 256, 1,024, 4,096, 8,192;
@@ -131,9 +138,12 @@ These are counterfactual policy replays, not measured G runs.
 
 The grid contains 7,500 simulated scenarios. It is labeled `data_kind=simulated` and is never pooled with historical observations.
 
+G0 is an ablation control with exactly the G configuration except `lookahead_weight=0`. It isolates the value of the future-cache penalty from the other G changes.
+
 Selected simulated findings:
 
 - G was cheaper than F in 2,668 scenarios, equal in 4,717, and more expensive in 115.
+- G was cheaper than G0 in 316 scenarios, equal in 7,046, and more expensive in 138.
 - G was more conservative than F in 626 scenarios, where F chose Flash on a low-complexity turn and G stayed on Step 5.
 - Higher return probability increased conservative decisions: 39 at return probability 0 versus 275 at 1.
 - Higher retention increased conservatism: 15 scenarios at retention 0 versus 385 at retention 1.
@@ -141,12 +151,32 @@ Selected simulated findings:
 - Prefix underestimation (-25%) made G markedly more conservative; overestimation (+25%) made it more aggressive.
 - When Step 5's expected output was much larger than Flash's, G switched more often. When Flash's expected output was much larger, G stayed on Step 5 more often.
 
+The G0 ablation shows where the future penalty helps or hurts:
+
+- At return probability 0 or retention probability 0, G and G0 are identical, as expected.
+- With 8,192 tokens of growth, G beat G0 in 99 scenarios, lost in 38, and was conservative in 137; mean cost delta was -0.000827 CNY.
+- At return probability 1, G beat G0 in 137 scenarios but lost in 112, with 249 conservative cases and a positive mean delta of +0.000466 CNY.
+- At retention 0.9, G beat G0 in 68 scenarios but lost in 88; the penalty was too aggressive on average in that slice.
+- With predicted outputs 32/2,048, G beat G0 in 136 scenarios and lost in 20, the strongest favorable output-asymmetry slice.
+- With predicted outputs 2,048/32, G never beat G0 and lost in 9, showing over-conservatism when Step 5 output is already expensive.
+
 These are simulated sensitivities, not measured savings.
+
+## Output-prediction bias sensitivity
+
+The baseline grid uses ideal output predictions: predicted and simulated actual output lengths are equal. `output-bias` decouples them while keeping the policy's predicted outputs fixed:
+
+```bash
+python scripts/compare_lookahead.py output-bias --out results/lookahead-output-bias.csv
+```
+
+Biases from -50% to +100% are applied to simulated actual output tokens. Across 7,500 scenarios per bias, G vs F remained in 2,626–2,672 cheaper, 4,717 equal, and 111–157 more-expensive cases. G vs G0 remained in 309–320 cheaper, 7,046 equal, and 134–145 more-expensive cases. The broad pattern is stable, but the cost delta and switch threshold remain sensitive to output prediction error.
 
 ## Reproduction
 
 ```bash
 python scripts/compare_lookahead.py grid --out results/lookahead-grid.csv
+python scripts/compare_lookahead.py output-bias --out results/lookahead-output-bias.csv
 python scripts/compare_lookahead.py replay results/cache-20261224T182123Z-96bf13/turns.jsonl --out results/lookahead-replay.csv
 python -m step_router cache --dry-run --groups G --context-tokens 8192
 python -m step_router cache --mock --groups G --context-tokens 8192 --history-mode fixed --tool-output-turns 3 --task-mode information-extraction --stream
@@ -159,6 +189,7 @@ python -m step_router cache --mock --groups G --context-tokens 8192 --history-mo
 - One-step lookahead only; no multi-turn planning or learned value function.
 - Return and retention probabilities are uncalibrated assumptions.
 - Expected output lengths are exogenous and may be wrong.
+- The output-bias grid applies a common multiplicative bias to both models; it does not cover every model-specific error pattern.
 - The public price snapshot is not Step Plan subscription accounting.
 - The grid is simulated and does not establish provider cache behavior.
 - Phase 2B has no counterfactual real observation for the alternate model choice.

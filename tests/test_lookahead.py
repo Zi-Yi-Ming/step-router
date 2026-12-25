@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -126,6 +127,12 @@ class LookaheadPolicyTests(unittest.TestCase):
             {"cache_retention_probability": 1.1},
             {"lookahead_weight": -1},
             {"minimum_switch_savings": -0.1},
+            {"return_probability": math.nan},
+            {"cache_retention_probability": math.inf},
+            {"lookahead_weight": math.nan},
+            {"lookahead_weight": math.inf},
+            {"minimum_switch_savings": math.nan},
+            {"minimum_switch_savings": -math.inf},
             {"expected_output_tokens_by_model": {STEP: -1, FLASH: 32}},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
@@ -222,6 +229,45 @@ class LookaheadCacheIntegrationTests(unittest.TestCase):
             return [row["model_key"] for row in rows[:2]]
 
         self.assertEqual(run(1000), run(100000))
+
+    def test_mixed_group_permutations_initialize_g_state_per_group(self):
+        def transport(_url, model, *_args, **_kwargs):
+            return {
+                "http_status": 200,
+                "response_model": model,
+                "ttft_ms": 1.0,
+                "total_latency_ms": 2.0,
+                "finish": "stop",
+                "done": True,
+                "content": "ok",
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 10, "total_tokens": 1010, "prompt_tokens_details": {"cached_tokens": 0}},
+            }
+        for groups in ("F,G", "G,F", "A,B,E,F,G", "G,A,F", "F,G,A"):
+            with self.subTest(groups=groups), tempfile.TemporaryDirectory() as tmp:
+                result = cache.run_experiment({}, Path(tmp), context_tokens=100, groups=groups, mock=True, run_id="mixed-" + groups.replace(",", "-"), transport=transport)
+                rows = [json.loads(line) for line in (Path(result["folder"]) / "turns.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(result["status"], "completed_mock")
+            self.assertTrue(all(row["lookahead"] for row in rows if row["group"] == "G"))
+
+    def test_repeats_have_independent_g_state(self):
+        def transport(_url, model, *_args, **_kwargs):
+            return {
+                "http_status": 200,
+                "response_model": model,
+                "ttft_ms": 1.0,
+                "total_latency_ms": 2.0,
+                "finish": "stop",
+                "done": True,
+                "content": "ok",
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 10, "total_tokens": 1010, "prompt_tokens_details": {"cached_tokens": 0}},
+            }
+        with tempfile.TemporaryDirectory() as tmp:
+            result = cache.run_experiment({}, Path(tmp), context_tokens=100, groups="G", repeats=2, mock=True, run_id="g-repeats", transport=transport)
+            rows = [json.loads(line) for line in (Path(result["folder"]) / "turns.jsonl").read_text(encoding="utf-8").splitlines()]
+        first_turns = [row for row in rows if row["turn"] == 1]
+        self.assertEqual(len(first_turns), 2)
+        self.assertTrue(all(row["lookahead"]["expected_cached_tokens"][STEP] == 0 for row in first_turns))
+        self.assertTrue(all(row["lookahead"]["expected_cached_tokens"][FLASH] == 0 for row in first_turns))
 
 
 if __name__ == "__main__":

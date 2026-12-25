@@ -630,7 +630,7 @@ def run_experiment(
             seen_logical: dict[str, int] = {}
             previous_prompt_tokens: int | None = None
             previous_message_count = 0
-            lookahead_state = LookaheadState(lookahead_config) if item["group"] == "G" else None
+            lookahead_state = LookaheadState(lookahead_config) if items[0]["group"] == "G" else None
             for item in items:
                 index = item["turn"] - 1
                 estimated_input_tokens, estimated_input_delta_tokens, input_estimate_method = _estimate_input_tokens(

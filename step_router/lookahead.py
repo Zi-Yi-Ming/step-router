@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
@@ -21,12 +22,12 @@ class LookaheadConfig:
     def __post_init__(self) -> None:
         for name in ("return_probability", "cache_retention_probability"):
             value = getattr(self, name)
-            if not 0 <= value <= 1:
+            if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or not 0 <= value <= 1:
                 raise ValueError(f"{name} must be between 0 and 1")
-        if self.lookahead_weight < 0:
-            raise ValueError("lookahead_weight must be nonnegative")
-        if self.minimum_switch_savings < 0:
-            raise ValueError("minimum_switch_savings must be nonnegative")
+        for name in ("lookahead_weight", "minimum_switch_savings"):
+            value = getattr(self, name)
+            if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
         outputs = dict(self.expected_output_tokens_by_model)
         if set(outputs) != {STEP, FLASH}:
             raise ValueError("expected output tokens must be provided for both models")
@@ -93,7 +94,7 @@ class LookaheadState:
         return expected_cached
 
     def decide(self, complexity: float, prompt: int, previous_model: str | None) -> tuple[Decision, dict[str, Any]]:
-        if not 0 <= complexity <= 1 or prompt < 1:
+        if not isinstance(complexity, (int, float)) or isinstance(complexity, bool) or not math.isfinite(complexity) or not 0 <= complexity <= 1 or type(prompt) is not int or prompt < 1:
             raise ValueError("expected complexity in [0,1] and positive prompt")
         if previous_model not in {None, STEP, FLASH}:
             raise ValueError("unknown previous model")
