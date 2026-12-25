@@ -25,12 +25,93 @@ MODEL_ID = "vllm-sr/Decision-2.0-Kai-0.6B"
 MODEL_REVISION = "cd49ea3813fd8ba0928a9a23ef6c9a0f2f0cd764"
 EXPECTED_MODEL_SHA256 = "bb806f31a14d4532a1b5e00984442128f47f46cbbc68e57e7623327c81cfb983"
 EXPECTED_MANIFEST_SHA256 = "ca7bf2cff1494a5bfc51f4271f52557da0f3ce3b6f0f6e7a2b4118cb4965e92e"
+MODEL_PROFILES: dict[str, dict[str, Any]] = {
+    "kai": {
+        "model_id": MODEL_ID,
+        "revision": MODEL_REVISION,
+        "model_sha256": EXPECTED_MODEL_SHA256,
+        "manifest_sha256": EXPECTED_MANIFEST_SHA256,
+        "native_files": [
+            "backbone/config.json",
+            "backbone/model.safetensors",
+            "chat_template.jinja",
+            "decision_config.json",
+            "decision_head.safetensors",
+            "tokenizer.json",
+            "tokenizer_config.json",
+        ],
+        "family": "decision2",
+        "parameters": 597103104,
+        "supports_direct": True,
+    },
+    "vela": {
+        "model_id": "vllm-sr/Vela-2.0-0.3B",
+        "revision": "a3209a50dc3ebd7e3b7520440d8fba666000f4c4",
+        "model_sha256": "7e786f91413961d76a8b85318f70fea1509124fe33709a8c12d6badf8d2ccda4",
+        "native_files": [
+            "calibration.json",
+            "config.json",
+            "model.safetensors",
+            "tokenizer.json",
+        ],
+        "family": "vela2",
+        "parameters": 309114371,
+        "device": "cpu",
+        "dtype": "float32",
+        "supports_direct": False,
+    },
+    "pico": {
+        "model_id": "vllm-sr/vela3.1-pico-150m",
+        "revision": "dad77ad7a83c884b3e608a58c13cf25beba00803",
+        "model_sha256": "d3421c0e7d3510bb438179369402a6e1c6ada6bdab7aa217e630e4dee380c268",
+        "native_files": [
+            "config.json",
+            "model.safetensors",
+            "router_questions.json",
+            "tokenizer.json",
+            "vela3_config.json",
+        ],
+        "family": "vela3_pico",
+        "parameters": 153207299,
+        "device": "cpu",
+        "dtype": "float32",
+        "question_types": ["choice", "noul", "span"],
+        "supports_direct": False,
+    },
+}
 CLASS_ORDER = ["easy", "medium", "hard"]
 WARMUP_STATES = [
     "Translate this sentence into English: 今天天气很好。",
     "Extract all email addresses from the following text.",
     "Design a backward-compatible migration for a multi-tenant database.",
 ]
+
+
+def get_model_profile(name: str) -> dict[str, Any]:
+    try:
+        return MODEL_PROFILES[name]
+    except KeyError as exc:
+        raise ValueError(f"unsupported model profile: {name!r}") from exc
+
+
+def profile_for_args(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
+    name = getattr(args, "model_profile", "kai")
+    return name, get_model_profile(name)
+
+
+def identity_for_profile(profile: dict[str, Any]) -> dict[str, Any]:
+    identity = {
+        field: profile[field]
+        for field in ("model_id", "revision", "model_sha256")
+    }
+    if profile.get("manifest_sha256"):
+        identity["manifest_sha256"] = profile["manifest_sha256"]
+    return identity
+
+
+def repeat_index_for_args(args: argparse.Namespace) -> int:
+    repeat_index = getattr(args, "repeat_index", None)
+    return 0 if repeat_index is None else repeat_index
 
 
 def state_for_case(case: dict[str, Any], view: str) -> Any:
@@ -483,6 +564,16 @@ def positive_int(value: str) -> int:
     return parsed
 
 
+def non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be greater than or equal to zero")
+    return parsed
+
+
 def warmup_count(value: str) -> int:
     try:
         parsed = int(value)
@@ -494,10 +585,19 @@ def warmup_count(value: str) -> int:
 
 
 def validate_run_options(args: argparse.Namespace) -> None:
+    profile_name, profile = profile_for_args(args)
+    if getattr(args, "runtime", None) == "direct" and not profile["supports_direct"]:
+        raise ValueError(f"{profile_name.title()} model profile supports only native srun runtime; direct mode is out of scope")
     if not isinstance(args.performance_repeats, int) or isinstance(args.performance_repeats, bool) or args.performance_repeats <= 0:
         raise ValueError("performance_repeats must be an integer greater than zero")
     if not isinstance(args.warmup, int) or isinstance(args.warmup, bool) or not 0 <= args.warmup <= len(WARMUP_STATES):
         raise ValueError(f"warmup must be an integer between 0 and {len(WARMUP_STATES)}")
+    repeat_index = getattr(args, "repeat_index", None)
+    if repeat_index is not None:
+        if not isinstance(repeat_index, int) or isinstance(repeat_index, bool) or repeat_index < 0:
+            raise ValueError("repeat_index must be an integer greater than or equal to zero")
+        if args.performance_repeats != 1:
+            raise ValueError("repeat_index requires performance_repeats=1")
 
 
 def identity_equal(field: str, observed: Any, expected: Any) -> bool:
@@ -550,8 +650,8 @@ def validate_identity(
             "sources": model_id_sources,
         }
     missing_fields = sorted(
-        field for field, value in observed.items()
-        if (value is None or value == "") and field not in conflicts
+        field for field in expected
+        if observed.get(field) in (None, "") and field not in conflicts
     )
     result = {
         "status": "conflict" if conflicts else "missing" if missing_fields else "matched",
@@ -614,6 +714,8 @@ def attempt_summary(case_attempts: list[list[dict[str, Any]]], repeats: int) -> 
 
 def run_direct(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
     validate_run_options(args)
+    profile_name, profile = profile_for_args(args)
+    repeat_offset = repeat_index_for_args(args)
     cases = load_cases(args.dataset, args.split)
     if not cases:
         raise ValueError(f"no cases found for split {args.split!r}")
@@ -639,9 +741,12 @@ def run_direct(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
         observed_model_identity.get("model_id") or manifest.get("repo_id")
     )
     expected_model_identity = {"model_id": args.repo_id, "revision": args.revision}
-    if args.repo_id == MODEL_ID and args.revision == MODEL_REVISION:
-        expected_model_identity["model_sha256"] = EXPECTED_MODEL_SHA256
-        expected_model_identity["manifest_sha256"] = EXPECTED_MANIFEST_SHA256
+    if args.repo_id == profile["model_id"] and args.revision == profile["revision"]:
+        expected_model_identity.update({
+            field: value
+            for field, value in identity_for_profile(profile).items()
+            if field not in ("model_id", "revision")
+        })
     warmup_latencies: list[float] = []
     first_inference_ms = None
     for state in WARMUP_STATES[: args.warmup]:
@@ -662,11 +767,11 @@ def run_direct(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
         for case in cases:
             first_record = None
             attempts: list[dict[str, Any]] = []
-            for repeat_index in range(args.performance_repeats):
+            for technical_index in range(args.performance_repeats):
                 record, _ = infer_one(model, case, args.input_view, args.question_profile)
                 record.update({
                     "run_id": run_id,
-                    "repeat_index": repeat_index,
+                    "repeat_index": repeat_offset + technical_index,
                     "model_id": observed_model_identity.get("model_id"),
                     "revision": observed_model_identity.get("revision"),
                     "model_sha256": observed_model_identity.get("model_sha256"),
@@ -693,6 +798,10 @@ def run_direct(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
     metadata = {
         **attempt_summary(case_attempts, args.performance_repeats),
         "run_id": run_id,
+        "model_profile": profile_name,
+        "model_family": profile["family"],
+        "native_files": profile["native_files"],
+        "repeat_index": repeat_offset,
         "git_sha": git_sha(),
         "dataset": str(args.dataset.resolve()),
         "dataset_sha256": sha256_file(args.dataset),
@@ -737,7 +846,7 @@ def run_direct(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
         "router_end_to_end_extra_latency_ms": None,
         "router_end_to_end_note": "not measured by independent Python inference runner",
     }
-    (args.output_dir / "kai-run.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+    (args.output_dir / f"{profile_name}-run.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     return metadata
 
 
@@ -746,14 +855,17 @@ def get_json(url: str, timeout: float = 10.0) -> dict[str, Any]:
         return json.loads(response.read().decode("utf-8"))
 
 
-def served_model_card(base_url: str) -> dict[str, Any]:
+def served_model_card(base_url: str, model_profile: str = "kai") -> dict[str, Any]:
+    profile = get_model_profile(model_profile)
     payload = get_json(base_url.rstrip("/") + "/v1/models")
     cards = payload.get("data") or []
     if len(cards) != 1:
         raise ValueError(f"expected exactly one served model, got {len(cards)}")
     card = cards[0]
-    if card.get("model_sha256") != EXPECTED_MODEL_SHA256:
+    if card.get("model_sha256") != profile["model_sha256"]:
         raise ValueError(f"unexpected served model identity: {card.get('model_sha256')!r}")
+    if not profile["supports_direct"] and card.get("revision") != profile["revision"]:
+        raise ValueError(f"unexpected served model revision: {card.get('revision')!r}")
     if card.get("ready") is not True:
         raise ValueError(f"served model is not ready: {card.get('status')!r}")
     return card
@@ -786,17 +898,14 @@ def container_peak_memory(container: str | None) -> int | None:
 
 def run_srun(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
     validate_run_options(args)
+    profile_name, profile = profile_for_args(args)
+    repeat_offset = repeat_index_for_args(args)
     cases = load_cases(args.dataset, args.split)
     if not cases:
         raise ValueError(f"no cases found for split {args.split!r}")
     args.output_dir.mkdir(parents=True, exist_ok=False)
-    card = served_model_card(args.base_url)
-    expected_model_identity = {
-        "model_id": MODEL_ID,
-        "revision": MODEL_REVISION,
-        "model_sha256": EXPECTED_MODEL_SHA256,
-        "manifest_sha256": EXPECTED_MANIFEST_SHA256,
-    }
+    card = served_model_card(args.base_url, profile_name)
+    expected_model_identity = identity_for_profile(profile)
     observed_model_identity = {
         "model_id": card.get("id"),
         "revision": card.get("revision"),
@@ -830,13 +939,13 @@ def run_srun(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
         for case in cases:
             first_record = None
             attempts: list[dict[str, Any]] = []
-            for repeat_index in range(args.performance_repeats):
+            for technical_index in range(args.performance_repeats):
                 record = infer_one_http(
                     case["id"], case, args.base_url, args.input_view, question_profile=args.question_profile
                 )
                 record.update({
                     "run_id": run_id,
-                    "repeat_index": repeat_index,
+                    "repeat_index": repeat_offset + technical_index,
                     "preprocess_hash": sha256_file(Path(__file__)),
                     "device": "cpu",
                     "threads": args.threads,
@@ -858,6 +967,10 @@ def run_srun(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
     metadata = {
         **attempt_summary(case_attempts, args.performance_repeats),
         "run_id": run_id,
+        "model_profile": profile_name,
+        "model_family": profile["family"],
+        "native_files": profile["native_files"],
+        "repeat_index": repeat_offset,
         "git_sha": git_sha(),
         "dataset": str(args.dataset.resolve()),
         "dataset_sha256": sha256_file(args.dataset),
@@ -870,11 +983,11 @@ def run_srun(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
         ]),
         "startup_model_identity": observed_model_identity,
         "identity_validation": identity_summary(identity_validations),
-        "model_id": MODEL_ID,
-        "model_revision": MODEL_REVISION,
+        "model_id": profile["model_id"],
+        "model_revision": profile["revision"],
         "model_sha256": card["model_sha256"],
         "model_name": card["id"],
-        "parameter_count": card.get("parameters"),
+        "parameter_count": card.get("parameters") or profile.get("parameters"),
         "runtime": "vllm-srun 0.2.0 HTTP /v1/systemone",
         "runtime_container": args.runtime_container,
         "runtime_image": "ghcr.io/vllm-project/semantic-router/vllm-sr:v0.5.0",
@@ -908,7 +1021,7 @@ def run_srun(args: argparse.Namespace, run_id: str) -> dict[str, Any]:
         "router_end_to_end_extra_latency_ms": None,
         "router_end_to_end_note": "not measured by standalone vllm-srun HTTP runner",
     }
-    (args.output_dir / "kai-run.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+    (args.output_dir / f"{profile_name}-run.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     return metadata
 
 
@@ -930,8 +1043,9 @@ def runtime_versions() -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run real Kai 0.6B decisions for semantic-routing evaluation")
+    parser = argparse.ArgumentParser(description="Run real semantic decision models for semantic-routing evaluation")
     parser.add_argument("--runtime", choices=["srun", "direct"], default="srun")
+    parser.add_argument("--model-profile", choices=sorted(MODEL_PROFILES), default="kai")
     parser.add_argument("--base-url", default="http://127.0.0.1:18100")
     parser.add_argument("--runtime-container", default="step-router-kai-cd49ea3813fd")
     parser.add_argument("--model-load-ms", type=float)
@@ -939,27 +1053,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--split", choices=["all", "development", "test"], default="all")
     parser.add_argument("--model-path", type=Path)
-    parser.add_argument("--repo-id", default=MODEL_ID)
-    parser.add_argument("--revision", default=MODEL_REVISION)
+    parser.add_argument("--repo-id")
+    parser.add_argument("--revision")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--input-view", choices=["current-user", "request-json"], default="current-user")
     parser.add_argument("--question-profile", choices=["custom", "upstream-canonical"], default="upstream-canonical")
     parser.add_argument("--warmup", type=warmup_count, default=3)
     parser.add_argument("--performance-repeats", type=positive_int, default=1)
+    parser.add_argument("--repeat-index", type=non_negative_int)
     parser.add_argument("--seed", type=int, default=20261225)
     parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--run-id")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    profile = get_model_profile(args.model_profile)
+    args.repo_id = args.repo_id or profile["model_id"]
+    args.revision = args.revision or profile["revision"]
+    validate_run_options(args)
     cases = load_cases(args.dataset, args.split)
     if args.dry_run:
         print(json.dumps({
             "status": "dry_run",
             "dataset_sha256": sha256_file(args.dataset),
             "split": args.split,
+            "model_profile": args.model_profile,
             "model_id": args.repo_id,
             "revision": args.revision,
+            "repeat_index": args.repeat_index,
             "input_view": args.input_view,
             "question_profile": args.question_profile,
             "runtime": args.runtime,

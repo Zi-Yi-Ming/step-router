@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import socket
@@ -27,6 +28,12 @@ EXPLICIT_ALIASES = {
     "step-3.7-flash": "step-3.7-flash-explicit",
 }
 LOGICAL_TO_PUBLIC = {"step5": "step-5", "step37-flash": "step-3.7-flash"}
+WARMUP_STATES = [
+    "Translate this sentence into English: 今天天气很好。",
+    "Extract all email addresses from the following text.",
+    "Design a backward-compatible migration for a multi-tenant database.",
+]
+SEMANTIC_READINESS_STATE = "Determine whether a retry-safe idempotent webhook handler requires medium or hard complexity."
 
 
 def load_cases(path: Path, split: str = "all") -> list[dict[str, Any]]:
@@ -87,6 +94,8 @@ def result_record(
     upstream_log_index: int | None = None,
     failure_stage: str | None = None,
     execution_kind: str = "native_rule_with_mock_upstream",
+    signal_status: str | None = None,
+    fallback_used: bool | None = None,
 ) -> dict[str, Any]:
     headers = headers or {}
     selected = None
@@ -112,6 +121,8 @@ def result_record(
         "http_status": http_status,
         "upstream_log_index": upstream_log_index,
         "failure_stage": failure_stage,
+        "signal_status": signal_status,
+        "fallback_used": fallback_used,
         "execution_kind": execution_kind,
         "upstream_kind": "mock",
         "real_step_plan": False,
@@ -182,6 +193,59 @@ def wait_runtime_ready(container_name: str, timeout: float = 180.0, poll_interva
     raise TimeoutError(f"model runtime readiness timeout: {container_name}")
 
 
+def save_container_logs(container_name: str, path: Path) -> None:
+    result = subprocess.run(
+        ["docker", "logs", container_name], capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+    )
+    separator = "" if not result.stdout or result.stdout.endswith("\n") else "\n"
+    path.write_text(result.stdout + separator + result.stderr, encoding="utf-8")
+
+
+def router_replay_events(container_name: str) -> list[dict[str, Any]]:
+    result = subprocess.run(
+        ["docker", "logs", container_name], capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+    )
+    events = []
+    for line in (result.stdout + "\n" + result.stderr).splitlines():
+        try:
+            payload = json.loads(line)
+        except (ValueError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and payload.get("msg") == "router_replay_complete":
+            events.append(payload)
+    return events
+
+
+def validate_semantic_replay_event(
+    event: dict[str, Any], selected_decision: str, selected_model: str,
+) -> dict[str, Any]:
+    if event.get("msg") != "router_replay_complete" or event.get("original_model") != "step-router-semantic":
+        raise ValueError("semantic replay event is missing or has the wrong entrypoint")
+    values = event.get("signal_values") or {}
+    labels = ("easy", "medium", "hard")
+    probabilities = {label: values.get(f"complexity:difficulty:{label}") for label in labels}
+    if any(
+        not isinstance(value, (int, float)) or isinstance(value, bool)
+        or not math.isfinite(value) or not 0 <= value <= 1
+        for value in probabilities.values()
+    ):
+        raise ValueError("semantic complexity signal is missing a valid class-probability vector")
+    predicted = max(labels, key=lambda label: probabilities[label])
+    expected_by_decision = {"flash-easy": "easy", "step5-hard": "hard", "step5-default": "medium"}
+    if selected_decision not in expected_by_decision or predicted != expected_by_decision[selected_decision]:
+        raise ValueError("semantic decision does not match the complexity argmax")
+    if event.get("decision") != selected_decision or event.get("selected_model") != selected_model:
+        raise ValueError("semantic replay event does not match the observed routing headers")
+    return {
+        "status": "ok",
+        "predicted_difficulty": predicted,
+        "probabilities": probabilities,
+        "fallback_used": False,
+    }
+
+
 def start_capture_router(
     env: dict[str, str],
     container_name: str,
@@ -206,6 +270,8 @@ def capture_one(
     mock_log: Path,
     run_id: str,
     entrypoint: str = "step-router",
+    repeat_index: int = 0,
+    container_name: str | None = None,
 ) -> dict[str, Any]:
     before = len(read_records(mock_log))
     started = time.perf_counter()
@@ -216,6 +282,8 @@ def capture_one(
         if entrypoint == "step-router-semantic"
         else "native_rule_with_mock_upstream"
     )
+    semantic = entrypoint == "step-router-semantic"
+    before_events = len(router_replay_events(container_name)) if semantic and container_name else None
     try:
         status, headers, raw = post_chat(port, body)
         latency_ms = (time.perf_counter() - started) * 1000.0
@@ -234,13 +302,40 @@ def capture_one(
             raise ValueError(f"mock model {mock.get('model')!r} does not match {selected!r}")
         if summary.get("model") != expected_provider:
             raise ValueError(f"response model {summary.get('model')!r} does not match {selected!r}")
+        signal_status = None
+        fallback_used = None
+        if semantic:
+            if container_name is None or before_events is None:
+                raise ValueError("semantic capture requires a container name")
+            new_events = router_replay_events(container_name)[before_events:]
+            event = next((item for item in reversed(new_events) if item.get("msg") == "router_replay_complete"), None)
+            if event is None:
+                raise ValueError("semantic replay event is missing")
+            try:
+                signal = validate_semantic_replay_event(
+                    event, headers.get("x-vsr-selected-decision"), headers.get("x-vsr-selected-model"),
+                )
+            except ValueError:
+                signal_status = "missing" if not event.get("signal_values") else "invalid"
+                return result_record(
+                    case["id"], status="error", headers=headers, latency_ms=latency_ms,
+                    provider_model=mock.get("model"), run_id=run_id, requested_model=body["model"],
+                    request_hash=request_hash, failure_stage="semantic_signal_validation",
+                    execution_kind=execution_kind, repeat_index=repeat_index,
+                    signal_status=signal_status,
+                    fallback_used=headers.get("x-vsr-selected-decision") == "step5-default",
+                    error="semantic complexity signal is missing, invalid, or inconsistent with the selected decision",
+                )
+            signal_status = signal["status"]
+            fallback_used = signal["fallback_used"]
         return result_record(
             case["id"], status="ok", headers=headers, latency_ms=latency_ms, provider_model=mock.get("model"),
             run_id=run_id, requested_model=body["model"], request_hash=request_hash,
             upstream_request_hash=canonical_hash(mock.get("body")),
             response_hash=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
             response_model=summary.get("model"), http_status=status, upstream_log_index=before,
-            execution_kind=execution_kind,
+            execution_kind=execution_kind, repeat_index=repeat_index,
+            signal_status=signal_status, fallback_used=fallback_used,
         )
     except Exception as exc:
         latency_ms = (time.perf_counter() - started) * 1000.0
@@ -248,7 +343,60 @@ def capture_one(
             case["id"], status=error_status(exc), latency_ms=latency_ms, error=f"{type(exc).__name__}: {exc}",
             run_id=run_id, requested_model=body["model"], request_hash=request_hash,
             failure_stage="routing_or_upstream_validation", execution_kind=execution_kind,
+            repeat_index=repeat_index,
         )
+
+
+def run_warmup(
+    port: int,
+    cases: list[dict[str, Any]],
+    mock_log: Path,
+    run_id: str,
+    entrypoint: str,
+    count: int,
+    container_name: str | None = None,
+) -> list[dict[str, Any]]:
+    if type(count) is not int or not 0 <= count <= len(cases):
+        raise ValueError(f"warmup must be between 0 and {len(cases)}")
+    records = []
+    for case in cases[:count]:
+        record = capture_one(
+            port, case, mock_log, run_id, entrypoint=entrypoint, repeat_index=0,
+            container_name=container_name,
+        )
+        if record["status"] != "ok":
+            raise RuntimeError(f"warmup failed for {case['id']}: {record.get('error')}")
+        records.append(record)
+    return records
+
+
+def wait_semantic_signal_ready(
+    container_name: str,
+    port: int,
+    mock_log: Path,
+    run_id: str,
+    entrypoint: str,
+    timeout: float = 60.0,
+    poll_interval: float = 0.5,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    probe = {
+        "id": "semantic-ready-probe",
+        "messages": [{"role": "user", "content": SEMANTIC_READINESS_STATE}],
+        "tools": [],
+    }
+    attempts = 0
+    while time.monotonic() < deadline:
+        attempts += 1
+        record = capture_one(
+            port, probe, mock_log, run_id, entrypoint=entrypoint, repeat_index=0,
+            container_name=container_name,
+        )
+        if record["status"] == "ok" and record.get("signal_status") == "ok":
+            record["probe_attempts"] = attempts
+            return record
+        time.sleep(poll_interval)
+    raise TimeoutError(f"semantic signal readiness timeout: {container_name}")
 
 
 def run_capture(
@@ -258,6 +406,8 @@ def run_capture(
     run_id: str,
     template_path: Path = ROOT / "config" / "router.yaml",
     entrypoint: str = "step-router",
+    warmup: int = 0,
+    repeat_index: int = 0,
 ) -> dict[str, Any]:
     cases = load_cases(dataset, split)
     if not cases:
@@ -271,6 +421,10 @@ def run_capture(
     mock = None
     container_started = False
     cleanup_ok = True
+    warmup_records: list[dict[str, Any]] = []
+    readiness_record: dict[str, Any] | None = None
+    router_started = None
+    semantic_ready_ms = None
     try:
         with tempfile.TemporaryDirectory(prefix="step-router-semantic-") as tmp:
             config_dir = Path(tmp) / "config"
@@ -291,6 +445,7 @@ def run_capture(
                 rendered = router.render_config(template_path, config_dir / "router.runtime.yaml", env)
                 (output_dir / "router.runtime.yaml").write_text(rendered.read_text(encoding="utf-8"), encoding="utf-8")
                 container_started = True
+                router_started = time.perf_counter()
                 if start_capture_router(
                     env, container_name, config_dir, template_path, router_port, run_id,
                 ) != 0:
@@ -298,14 +453,31 @@ def run_capture(
                 wait_http(f"http://127.0.0.1:{router_port}/v1/models", 120)
                 if "model_catalog:" in template_path.read_text(encoding="utf-8"):
                     wait_runtime_ready(container_name, timeout=180)
+                    if entrypoint == "step-router-semantic":
+                        readiness_record = wait_semantic_signal_ready(
+                            container_name, router_port, mock_log, run_id, entrypoint,
+                        )
+                        semantic_ready_ms = (time.perf_counter() - router_started) * 1000.0
+                warmup_cases = [
+                    {"id": f"warmup-{index}", "messages": [{"role": "user", "content": state}], "tools": []}
+                    for index, state in enumerate(WARMUP_STATES)
+                ]
+                warmup_records = run_warmup(
+                    router_port, warmup_cases, mock_log, run_id, entrypoint, warmup,
+                    container_name=container_name,
+                )
                 with predictions_path.open("w", encoding="utf-8") as handle:
                     for case in cases:
-                        record = capture_one(router_port, case, mock_log, run_id, entrypoint=entrypoint)
+                        record = capture_one(
+                            router_port, case, mock_log, run_id, entrypoint=entrypoint,
+                            repeat_index=repeat_index, container_name=container_name,
+                        )
                         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
                         handle.flush()
             finally:
                 try:
                     if container_started:
+                        save_container_logs(container_name, output_dir / "router.log")
                         cleanup_ok = router.cleanup_owned_container(container_name, OWNER_LABEL, run_id)
                 finally:
                     if mock is not None:
@@ -336,6 +508,19 @@ def run_capture(
             "template": str(template_path.resolve()),
             "template_sha256": sha256_file(template_path),
             "entrypoint": entrypoint,
+            "repeat_index": repeat_index,
+            "semantic_readiness_probe": (
+                {
+                    "status": readiness_record["status"],
+                    "latency_ms": readiness_record["latency_ms"],
+                    "probe_attempts": readiness_record.get("probe_attempts"),
+                    "router_start_to_semantic_ready_ms": semantic_ready_ms,
+                }
+                if readiness_record is not None else None
+            ),
+            "first_measured_request_ms": records[0]["latency_ms"] if records else None,
+            "warmup_requests": len(warmup_records),
+            "warmup_latency_ms": [record["latency_ms"] for record in warmup_records],
             "capture_script_sha256": sha256_file(Path(__file__)),
             "mock_script_sha256": sha256_file(ROOT / "scripts" / "mock_step_plan.py"),
             "docker_server_version": docker_version(),
@@ -343,6 +528,8 @@ def run_capture(
             "platform": platform.platform(),
             "backend": "local Mock Step Plan; no real inference API",
             "production_config_modified": False,
+            "router_log": "router.log",
+            "router_log_sha256": sha256_file(output_dir / "router.log"),
             "predictions_sha256": sha256_file(predictions_path),
         }
         (output_dir / "capture.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -359,9 +546,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--split", choices=["all", "development", "test"], default="all")
     parser.add_argument("--template", type=Path, default=ROOT / "config" / "router.yaml")
     parser.add_argument("--entrypoint", default="step-router")
+    parser.add_argument("--warmup", type=int, default=0)
+    parser.add_argument("--repeat-index", type=int, default=0)
     parser.add_argument("--run-id")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.warmup < 0:
+        parser.error("--warmup must be non-negative")
+    if args.repeat_index < 0:
+        parser.error("--repeat-index must be non-negative")
     cases = load_cases(args.dataset, args.split)
     if args.dry_run:
         print(json.dumps({
@@ -370,6 +563,8 @@ def main(argv: list[str] | None = None) -> int:
             "split": args.split,
             "template": str(args.template.resolve()),
             "entrypoint": args.entrypoint,
+            "warmup": args.warmup,
+            "repeat_index": args.repeat_index,
             "requests": [{"id": case["id"], "model": request_body_for_case(case, args.entrypoint)["model"]} for case in cases],
         }, ensure_ascii=False, indent=2))
         return 0
@@ -377,6 +572,7 @@ def main(argv: list[str] | None = None) -> int:
     metadata = run_capture(
         args.dataset, args.output_dir, args.split, run_id,
         template_path=args.template, entrypoint=args.entrypoint,
+        warmup=args.warmup, repeat_index=args.repeat_index,
     )
     print(json.dumps(metadata, ensure_ascii=False, indent=2))
     return 0 if metadata["failed"] == 0 else 1

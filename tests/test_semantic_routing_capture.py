@@ -84,6 +84,100 @@ class NativeSemanticCaptureTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 capture.wait_runtime_ready("container", timeout=0.002, poll_interval=0.001)
 
+    def test_save_container_logs_preserves_stdout_and_stderr(self):
+        result = type("Result", (), {"returncode": 0, "stdout": "out\n", "stderr": "err\n"})()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(capture.subprocess, "run", return_value=result) as run:
+            path = Path(tmp) / "router.log"
+            capture.save_container_logs("container", path)
+            self.assertEqual(path.read_text(encoding="utf-8"), "out\nerr\n")
+            run.assert_called_once_with(
+                ["docker", "logs", "container"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+            )
+
+    def test_router_replay_events_parses_only_completed_events(self):
+        complete = json.dumps({"msg": "router_replay_complete", "signal_values": {"complexity:difficulty": 0.8}})
+        other = json.dumps({"msg": "routing_decision", "decision": "flash-easy"})
+        result = type("Result", (), {"returncode": 0, "stdout": other + "\n" + complete + "\n", "stderr": ""})()
+        with patch.object(capture.subprocess, "run", return_value=result):
+            events = capture.router_replay_events("container")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["msg"], "router_replay_complete")
+
+    def test_semantic_readiness_probe_requires_observed_complexity_signal(self):
+        with patch.object(capture, "capture_one", return_value={"status": "ok", "signal_status": "ok"}) as capture_one:
+            record = capture.wait_semantic_signal_ready(
+                "container", 8899, Path("mock.jsonl"), "run-1", "step-router-semantic",
+                timeout=0.1, poll_interval=0.001,
+            )
+        self.assertEqual(record["status"], "ok")
+        capture_one.assert_called_once()
+
+    def test_semantic_readiness_probe_times_out_when_signal_is_absent(self):
+        with patch.object(capture, "capture_one", return_value={"status": "ok"}), \
+                self.assertRaises(TimeoutError):
+            capture.wait_semantic_signal_ready(
+                "container", 8899, Path("mock.jsonl"), "run-1", "step-router-semantic",
+                timeout=0.002, poll_interval=0.001,
+            )
+
+    def test_validate_semantic_replay_event_requires_signal_and_decision_agreement(self):
+        valid = {
+            "msg": "router_replay_complete",
+            "original_model": "step-router-semantic",
+            "decision": "flash-easy",
+            "selected_model": "step37-flash",
+            "signal_values": {
+                "complexity:difficulty": 0.8,
+                "complexity:difficulty:easy": 0.8,
+                "complexity:difficulty:medium": 0.1,
+                "complexity:difficulty:hard": 0.1,
+            },
+        }
+        result = capture.validate_semantic_replay_event(valid, "flash-easy", "step37-flash")
+        self.assertEqual(result["predicted_difficulty"], "easy")
+        self.assertFalse(result["fallback_used"])
+        for mutation in (
+            {"signal_values": None},
+            {"signal_values": {"complexity:difficulty:easy": 0.8}},
+            {"decision": "step5-default"},
+            {"selected_model": "step5"},
+        ):
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "semantic"):
+                capture.validate_semantic_replay_event({**valid, **mutation}, "flash-easy", "step37-flash")
+
+    def test_capture_one_rejects_http_200_default_without_complexity(self):
+        mock_record = {"model": "mock-step-5", "body": {"model": "mock-step-5"}}
+        headers = {
+            "x-vsr-selected-model": "step5",
+            "x-vsr-selected-decision": "step5-default",
+            "x-vsr-response-path": "upstream",
+        }
+        fallback_event = {
+            "msg": "router_replay_complete",
+            "original_model": "step-router-semantic",
+            "decision": "step5-default",
+            "selected_model": "step5",
+            "signal_values": None,
+        }
+        with patch.object(capture, "read_records", side_effect=[[], [mock_record]]), \
+                patch.object(capture, "post_chat", return_value=(200, headers, b"{}")), \
+                patch.object(capture, "summarize_response", return_value={"model": "mock-step-5"}), \
+                patch.object(capture, "router_replay_events", side_effect=[[], [fallback_event]]):
+            record = capture.capture_one(
+                8899,
+                {"id": "case-1", "messages": [{"role": "user", "content": "hello"}], "tools": []},
+                Path("mock.jsonl"),
+                "run-1",
+                entrypoint="step-router-semantic",
+                container_name="container",
+            )
+        self.assertEqual(record["status"], "error")
+        self.assertEqual(record["failure_stage"], "semantic_signal_validation")
+        self.assertTrue(record["fallback_used"])
+        self.assertEqual(record["signal_status"], "missing")
+
     def test_start_capture_router_preserves_experimental_template(self):
         template = Path("experimental.yaml")
         with patch.object(capture.router, "start_router", return_value=0) as start:
@@ -144,6 +238,85 @@ class NativeSemanticCaptureTests(unittest.TestCase):
         self.assertIs(record["real_step_plan"], False)
         self.assertEqual(record["routing_status"], "ok")
         self.assertEqual(record["upstream_status"], "ok")
+
+    def test_capture_one_stamps_requested_technical_repeat(self):
+        mock_record = {"model": "mock-step-5", "body": {"model": "mock-step-5"}}
+        headers = {
+            "x-vsr-selected-model": "step5",
+            "x-vsr-selected-decision": "step5-default",
+            "x-vsr-response-path": "upstream",
+        }
+        with patch.object(capture, "read_records", side_effect=[[], [mock_record]]), \
+                patch.object(capture, "post_chat", return_value=(200, headers, b"{}")), \
+                patch.object(capture, "summarize_response", return_value={"model": "mock-step-5"}):
+            record = capture.capture_one(
+                8899,
+                {"id": "case-1", "messages": [{"role": "user", "content": "hello"}], "tools": []},
+                Path("mock.jsonl"),
+                "run-1",
+                repeat_index=2,
+            )
+        self.assertEqual(record["repeat_index"], 2)
+
+    def test_warmup_uses_fixed_states_and_does_not_return_measurements(self):
+        cases = [{"id": state, "messages": [{"role": "user", "content": state}], "tools": []}
+                 for state in capture.WARMUP_STATES]
+        warmup_record = {"id": capture.WARMUP_STATES[0], "status": "ok", "latency_ms": 1.0}
+        with patch.object(capture, "capture_one", return_value=warmup_record) as capture_one:
+            records = capture.run_warmup(
+                8899, cases, Path("mock.jsonl"), "run-1", "step-router-semantic", 1,
+            )
+        self.assertEqual(records, [warmup_record])
+        capture_one.assert_called_once_with(
+            8899, cases[0], Path("mock.jsonl"), "run-1", entrypoint="step-router-semantic", repeat_index=0,
+            container_name=None,
+        )
+
+    def test_warmup_rejects_failed_or_oversized_requests(self):
+        cases = [{"id": "case-1", "messages": [], "tools": []}]
+        with patch.object(capture, "capture_one", return_value={"status": "error"}):
+            with self.assertRaisesRegex(RuntimeError, "warmup failed"):
+                capture.run_warmup(8899, cases, Path("mock.jsonl"), "run-1", "step-router", 1)
+        with patch.object(capture, "capture_one") as capture_one:
+            with self.assertRaisesRegex(ValueError, "warmup"):
+                capture.run_warmup(8899, cases, Path("mock.jsonl"), "run-1", "step-router", 2)
+            capture_one.assert_not_called()
+
+    def test_main_passes_warmup_and_repeat_index_to_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            dataset = self.dataset(folder)
+            metadata = {"failed": 0}
+            with patch.object(capture, "run_capture", return_value=metadata) as run_capture, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                code = capture.main([
+                    "--dataset", str(dataset),
+                    "--output-dir", str(folder / "out"),
+                    "--split", "test",
+                    "--warmup", "3",
+                    "--repeat-index", "2",
+                ])
+            self.assertEqual(code, 0)
+            self.assertEqual(run_capture.call_args.kwargs["warmup"], 3)
+            self.assertEqual(run_capture.call_args.kwargs["repeat_index"], 2)
+
+    def test_main_rejects_negative_warmup_or_repeat_before_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            dataset = self.dataset(folder)
+            for extra in (["--warmup", "-1"], ["--repeat-index", "-1"]):
+                with self.subTest(extra=extra), \
+                        patch.object(capture, "run_capture") as run_capture, \
+                        contextlib.redirect_stderr(io.StringIO()), \
+                        self.assertRaises(SystemExit) as raised:
+                    capture.main([
+                        "--dataset", str(dataset),
+                        "--output-dir", str(folder / "out"),
+                        "--split", "test",
+                        *extra,
+                    ])
+                self.assertEqual(raised.exception.code, 2)
+                run_capture.assert_not_called()
 
     def test_dry_run_does_not_call_docker(self):
         with tempfile.TemporaryDirectory() as tmp:

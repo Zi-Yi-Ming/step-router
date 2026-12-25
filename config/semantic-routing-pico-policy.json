@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "policy_revision": "phase-4c-2-pico-v1",
+  "frozen_at": "2026-12-25",
+  "selection_split": "development",
+  "test_set_touched_before_freeze": false,
+  "dataset": {
+    "path": "tests/fixtures/semantic_routing/cases.json",
+    "version": "semantic-routing-synthetic-v1",
+    "sha256": "e8fb09100fe02f4b40266e1a0b8e6c520b361be44e15702ee96ce304379a87d7",
+    "development_cases": 40,
+    "test_cases": 80,
+    "families": 60,
+    "source": "synthetic"
+  },
+  "model": {
+    "id": "vllm-sr/vela3.1-pico-150m",
+    "revision": "dad77ad7a83c884b3e608a58c13cf25beba00803",
+    "model_sha256": "d3421c0e7d3510bb438179369402a6e1c6ada6bdab7aa217e630e4dee380c268",
+    "runtime": "vllm-srun 0.2.0",
+    "runtime_image": "ghcr.io/vllm-project/semantic-router/vllm-sr:v0.5.0",
+    "device": "cpu",
+    "dtype": "float32",
+    "threads": 8,
+    "trust_remote_code": false
+  },
+  "decision": {
+    "question_profile": "upstream-canonical",
+    "instructions": "How difficult is this request to answer well?",
+    "criteria": {
+      "easy": "straightforward retrieval, rewriting or formatting",
+      "medium": "several steps of reasoning or a moderate amount of code or analysis",
+      "hard": "advanced multi-step reasoning or specialized expertise"
+    },
+    "class_order": [
+      "easy",
+      "medium",
+      "hard"
+    ],
+    "input_view": "current-user",
+    "truncation_policy": "Router native routing view: head_share=0.25, max_tokens=8192; standalone srun rejects over-budget input",
+    "confidence_definition": "choice_margin_normalized",
+    "prompt_sha256": "51f81ec29dc445835f3c0b6fcfd071bc5fc1411777b9edcd6967d9b0f168afc9"
+  },
+  "metric_definitions": {
+    "unsafe_downgrade": "User-requested metric: among preferred_model=step-5 cases, fraction routed to Flash. This includes both-acceptable cases and is not a strict unacceptable-downgrade metric.",
+    "flash_unacceptable_downgrade": "Strict safety metric: among cases where Flash is not in acceptable_models, fraction routed to Flash.",
+    "over_routing_flash_only_easy": "Among easy cases acceptable only for Flash, fraction routed to Step 5.",
+    "over_routing_flash_only_acceptable": "Among all cases acceptable only for Flash, fraction routed to Step 5."
+  },
+  "strategies": {
+    "R0": {
+      "kind": "fixed",
+      "model": "step-5"
+    },
+    "R1": {
+      "kind": "fixed",
+      "model": "step-3.7-flash"
+    },
+    "R2": {
+      "kind": "native_rule_observation",
+      "approximation": false
+    },
+    "R3": {
+      "kind": "semantic_mapping",
+      "mapping": {
+        "easy": "step-3.7-flash",
+        "medium": "step-5",
+        "hard": "step-5"
+      },
+      "fallback": "step-5"
+    },
+    "R4": {
+      "kind": "offline_hybrid_composition",
+      "mode": "protect_only",
+      "confidence_threshold": 0.5,
+      "threshold_used": false,
+      "protected_fields": [
+        "explicit_model",
+        "requires_history",
+        "active_tool_loop"
+      ],
+      "protection_action": "explicit model when supplied, otherwise step-5",
+      "unprotected_action": "R3 semantic mapping",
+      "native_router_integrated": false
+    }
+  },
+  "native_router_experiment": {
+    "config": "config/semantic-routing-pico-evaluation.yaml",
+    "config_sha256": "7dfef41a8dd0e2e22bd4e7d87eaa29e7cad51c38dd7c777cfa1e42daff3ab4c3",
+    "entrypoint": "step-router-semantic",
+    "deployment": "decision-pico",
+    "attachment": "model_runtime endpoint http://host.docker.internal:18102",
+    "default_primary_used": false,
+    "development_requests": 40,
+    "development_successes": 40,
+    "offline_R3_agreement_on_automatic_cases": "38/38; two additional explicit cases bypassed the semantic entrypoint"
+  },
+  "development_selection": {
+    "R2": {
+      "preferred_agreement": 0.575,
+      "acceptable_rate": 0.775,
+      "step5_preferred_to_flash": 0.15,
+      "flash_unacceptable_downgrade": 0.07142857142857142
+    },
+    "R3": {
+      "preferred_agreement": 0.7,
+      "acceptable_rate": 0.875,
+      "step5_preferred_to_flash": 0.55,
+      "flash_unacceptable_downgrade": 0.35714285714285715,
+      "difficulty_accuracy": 0.375,
+      "macro_f1": 0.24110671936758896
+    },
+    "rejected": {
+      "test_set_tuning": "Not performed; Development was used only for compatibility and frozen canonical configuration."
+    }
+  },
+  "reproducibility": {
+    "seed": 20261225,
+    "warmup_requests": 3,
+    "performance_repeats_for_test": 3,
+    "fixed_mock_backend": true,
+    "real_step_plan_calls": 0,
+    "production_router_modified": false
+  }
+}
