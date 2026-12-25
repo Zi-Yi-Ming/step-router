@@ -16,6 +16,7 @@ from .client import request_chat
 from .env import load_project_env
 from .experiment import FLASH, LABELS, STEP, TRACE, choose
 from .identity import validate_identity
+from .lookahead import LookaheadConfig, LookaheadState
 from .report import write_report as write_html_report
 from .settings import router_base_url, MODEL_SPECS, chat_url, native_model_id, resolve_api_key, step_plan_base_url
 from .telemetry import extract_usage_metrics
@@ -73,10 +74,10 @@ def normalize_groups(groups: str | None, policies: bool) -> list[str]:
         return list("ABCDEF") if policies else list("ABCD")
     parts = groups.split(",")
     if any(not part.strip() for part in parts):
-        raise ValueError("groups must be a comma-separated subset of A-F")
+        raise ValueError("groups must be a comma-separated subset of A-G")
     selected = [part.strip().upper() for part in parts]
-    if any(group not in {"A", "B", "C", "D", "E", "F"} for group in selected):
-        raise ValueError("groups must be a comma-separated subset of A-F")
+    if any(group not in {"A", "B", "C", "D", "E", "F", "G"} for group in selected):
+        raise ValueError("groups must be a comma-separated subset of A-G")
     return list(dict.fromkeys(selected))
 
 
@@ -522,6 +523,7 @@ def run_experiment(
     tool_output_tokens: int = 1024,
     task_mode: str = "reasoning",
     reasoning_effort: str | None = None,
+    lookahead_config: LookaheadConfig | None = None,
 ) -> dict[str, Any]:
     if target not in {"direct", "router"}:
         raise ValueError("target must be direct or router")
@@ -537,6 +539,10 @@ def run_experiment(
     if context_tokens < 1 or repeats < 1:
         raise ValueError("Context and repeat counts must be positive")
     selected_groups = normalize_groups(groups, policies)
+    if lookahead_config is not None and not isinstance(lookahead_config, LookaheadConfig):
+        raise ValueError("lookahead_config must be a LookaheadConfig")
+    if lookahead_config is None and "G" in selected_groups:
+        lookahead_config = LookaheadConfig()
     plan = build_plan(
         context_tokens, repeats, run_id, policies=policies, groups=groups,
         task_mode=task_mode, tool_output_turns=tool_output_turns,
@@ -561,6 +567,8 @@ def run_experiment(
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
+    if "G" in selected_groups:
+        config["lookahead"] = lookahead_config.to_dict()
     if dry_run:
         return {"status": "dry_run", "run_id": run_id, "config": config, "plan": plan}
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -622,13 +630,22 @@ def run_experiment(
             seen_logical: dict[str, int] = {}
             previous_prompt_tokens: int | None = None
             previous_message_count = 0
+            lookahead_state = LookaheadState(lookahead_config) if items[0]["group"] == "G" else None
             for item in items:
                 index = item["turn"] - 1
                 estimated_input_tokens, estimated_input_delta_tokens, input_estimate_method = _estimate_input_tokens(
                     messages, previous_prompt_tokens, previous_message_count,
                 )
+                lookahead_details = None
                 if item["group"] in {"E", "F"}:
                     decision = choose(item["group"], index, estimated_input_tokens, seen_logical)
+                    model_key = "step5" if decision.model == STEP else "step37-flash"
+                    reason = decision.reason
+                elif item["group"] == "G":
+                    previous_policy_model = None if previous_model is None else (STEP if previous_model == "step5" else FLASH)
+                    decision, lookahead_details = lookahead_state.decide(
+                        TRACE[index][0], estimated_input_tokens, previous_policy_model,
+                    )
                     model_key = "step5" if decision.model == STEP else "step37-flash"
                     reason = decision.reason
                 else:
@@ -670,7 +687,18 @@ def run_experiment(
                 switched = bool(ok and previous_model is not None and model_key != previous_model)
                 if switched:
                     switches += 1
-                predicted = min(estimated_input_tokens, seen_logical.get(policy_model, 0)) if item["group"] == "F" else None
+                if item["group"] == "F":
+                    predicted = min(estimated_input_tokens, seen_logical.get(policy_model, 0))
+                    cache_estimate_method = "previous_same_model_prompt_tokens"
+                    cache_estimate_source = "previous_prompt_length"
+                elif item["group"] == "G":
+                    predicted = lookahead_details["expected_cached_tokens"][policy_model]
+                    cache_estimate_method = "retention_weighted_previous_same_model_prompt_tokens"
+                    cache_estimate_source = "retention_weighted_previous_prompt_length"
+                else:
+                    predicted = None
+                    cache_estimate_method = None
+                    cache_estimate_source = None
                 record = {
                     "schema": "step_router.cache-request/v1",
                     "run_id": run_id,
@@ -733,9 +761,10 @@ def run_experiment(
                     "estimated_input_delta_tokens": estimated_input_delta_tokens,
                     "input_estimate_method": input_estimate_method,
                     "estimated_cached_tokens": predicted,
-                    "cache_estimate_method": "previous_same_model_prompt_tokens" if predicted is not None else None,
+                    "cache_estimate_method": cache_estimate_method,
+                    "lookahead": lookahead_details,
                     "predicted_cached_tokens": predicted,
-                    "cache_estimate_source": "previous_prompt_length" if predicted is not None else None,
+                    "cache_estimate_source": cache_estimate_source,
                     "error": result.get("error"),
                 }
                 handle.write(_redact(json.dumps(record, ensure_ascii=False), api_key) + "\n")
@@ -749,6 +778,8 @@ def run_experiment(
                         previous_prompt_tokens = metrics["prompt_tokens"]
                     else:
                         previous_prompt_tokens = None
+                    if lookahead_state is not None:
+                        lookahead_state.observe(policy_model, metrics["prompt_tokens"])
                     previous_message_count = len(messages)
                     if item["turn"] < 4:
                         assistant_content = FIXED_ASSISTANT[item["turn"] - 1] if history_mode == "fixed" else result.get("content", "")
@@ -796,21 +827,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=ROOT / "results")
     parser.add_argument("--run-id")
     parser.add_argument("--target", choices=["direct", "router"], default="direct")
-    parser.add_argument("--groups", help="comma-separated subset of A-F")
+    parser.add_argument("--groups", help="comma-separated subset of A-G")
     parser.add_argument("--history-mode", choices=["model", "fixed"], default="model")
     parser.add_argument("--tool-output-turns", default="", help="comma-separated turn numbers")
     parser.add_argument("--tool-output-tokens", type=int, default=1024)
     parser.add_argument("--task-mode", choices=["reasoning", "information-extraction"], default="reasoning")
     parser.add_argument("--reasoning-effort")
+    parser.add_argument("--return-probability", type=float, default=0.5)
+    parser.add_argument("--cache-retention-probability", type=float, default=0.9)
+    parser.add_argument("--lookahead-weight", type=float, default=1.0)
+    parser.add_argument("--expected-output-step5", type=int, default=32)
+    parser.add_argument("--expected-output-flash", type=int, default=32)
+    parser.add_argument("--minimum-switch-savings", type=float, default=0.0)
     args = parser.parse_args(argv)
     try:
         tool_output_turns = [int(value) for value in args.tool_output_turns.split(",") if value.strip()]
+        lookahead_config = LookaheadConfig(
+            return_probability=args.return_probability,
+            cache_retention_probability=args.cache_retention_probability,
+            lookahead_weight=args.lookahead_weight,
+            expected_output_tokens_by_model={
+                STEP: args.expected_output_step5,
+                FLASH: args.expected_output_flash,
+            },
+            minimum_switch_savings=args.minimum_switch_savings,
+        )
         result = run_experiment(
             load_project_env(ROOT), args.out, context_tokens=args.context_tokens, repeats=args.repeats,
             policies=args.policies, stream=args.stream, mock=args.mock, dry_run=args.dry_run, run_id=args.run_id,
             target=args.target, groups=args.groups, history_mode=args.history_mode,
             tool_output_turns=tool_output_turns, tool_output_tokens=args.tool_output_tokens,
             task_mode=args.task_mode, reasoning_effort=args.reasoning_effort,
+            lookahead_config=lookahead_config,
         )
     except ValueError as exc:
         parser.error(str(exc))

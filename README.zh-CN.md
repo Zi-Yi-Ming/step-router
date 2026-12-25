@@ -1,6 +1,6 @@
 # Step Router
 
-[English](README.md) · 简体中文 · [运行环境](docs/runtime.md) · [实验方案](docs/experiment.md) · [贡献指南](CONTRIBUTING.md)
+[English](README.md) · 简体中文 · [运行环境](docs/runtime.md) · [实验方案](docs/experiment.md) · [前瞻策略](docs/lookahead.md) · [贡献指南](CONTRIBUTING.md)
 
 一个编程助手已经用 Step 5 读过几万 token 的代码。下一轮只需要解释一段测试日志。此时切换到 Step 3.7 Flash，节省的输出费用能否抵消重新处理历史的成本？
 
@@ -50,7 +50,7 @@ python -m step_router report path/to/cache-experiment.jsonl
 
 ## 本地网关
 
-运行 `python -m step_router cache --mock --context-tokens 8192` 可以离线检查实验流程。两个模型入口均使用静态配置，`step-router-v2` 默认指向 Step 5。E、F 组的动态选择由 Python 实验程序完成。
+运行 `python -m step_router cache --mock --context-tokens 8192` 可以离线检查实验流程。两个模型入口均使用静态配置，`step-router-v2` 默认指向 Step 5。E、F 及显式启用的 G 组动态选择由 Python 实验程序完成。
 
 请先阅读[运行说明](docs/runtime.md)。配置凭据后，`cache` 需要指定 `--dry-run` 或 `--mock` 才能离线使用，`verify` 需要指定 `--check-only`。
 
@@ -81,6 +81,7 @@ python -m step_router probe --target router --size-k 8 --policies
 | D | 交替切换 | S F S F |
 | E | 按预置难度分流 | S F F S |
 | F | 难度门槛 + 前缀成本估计 | 每轮选择 |
+| G | 难度门槛 + 前缀成本 + 一步缓存前瞻 | 每轮选择 |
 
 各组的首条消息使用独立标识，组内仅追加统一的历史消息。离线演示使用固定回复。在线实验会追加上轮的真实回答，分析组间差异时需考虑回答长度和内容的变化。E 和 F 使用同一组预设难度分数。F 以模型上一次看到的输入长度估计可复用量，未考虑缓存驱逐或副本变化。估计值单独存放，绝不填入观测字段。该实验测量缓存行为，不证明模型回答质量、路由优越性或真实 Agent 任务成功率。
 
@@ -93,7 +94,7 @@ python -m step_router cache --mock --groups A,C --history-mode fixed --tool-outp
 
 以上命令均离线执行。默认仍为 A–D 组、真实回答历史、推理任务，且不发送 `reasoning_effort`。真实运行需另行确认额度；实验串行执行、首次失败即停止，不自动重试或回退端点。
 
-组名必须是 A–F 中的单个字母。双模型计划在传输前拒绝相同的 provider model ID；仅 A 或 B 的单模型运行仍允许。F 组在选模前估计新增输入（包括工具输出），并将估计值与实际 usage 分开记录。
+组名必须是 A–G 中的单个字母。双模型计划在传输前拒绝相同的 provider model ID；仅 A 或 B 的单模型运行仍允许。F 组在选模前估计新增输入（包括工具输出），并将估计值与实际 usage 分开记录。G 组增加可配置的一步未来缓存惩罚，仅通过显式 `--groups G` 启用，并保留高难度任务强制 Step 5 的能力约束。
 
 在线探测和离线模拟均按运行创建独立目录。run.json 记录实验参数，turns.jsonl 记录每轮指标，summary.csv 和 report.html 展示汇总。导入只生成后两项。命中率使用总命中量除以总输入量，失败或缺失数据的组显示为空。首个推理片段、首个正文片段（ttft_ms）、首个任意有效片段（first_delta_ms）和端到端耗时分别记录。字段含义参见 [Chat Completions API](https://platform.stepfun.com/docs/zh/api-reference/chat/chat-completion-create)。
 

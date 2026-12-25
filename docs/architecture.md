@@ -3,7 +3,7 @@
 ## Goals
 
 - One HTTP/SSE client for direct Step Plan and local Router traffic.
-- One cache experiment engine for A–F policies.
+- One cache experiment engine for A–G policies.
 - One canonical metric schema across live, imported, mock, and simulated data.
 - A thin operational layer around the official vLLM Semantic Router image.
 - No credentials or real artifacts in Git.
@@ -18,7 +18,8 @@
 | `step_router/env.py` | `.env` parsing with process-environment precedence |
 | `step_router/telemetry.py` | Usage extraction and validation |
 | `step_router/identity.py` | Requested/selected/response model identity and upstream-path validation |
-| `step_router/experiment.py` | A–F policies, fixtures, cost estimates, legacy summary compatibility |
+| `step_router/experiment.py` | Shared model constants, cost components, E/F policy helpers, legacy summary compatibility |
+| `step_router/lookahead.py` | G-group one-step cache-aware lookahead state and decision formula |
 | `step_router/cache.py` | Serial cache experiment engine and JSONL/CSV/Markdown/HTML output |
 | `step_router/verify.py` | Direct vs Router connectivity and usage-passthrough checks |
 | `step_router/router.py` | Config rendering, Docker lifecycle, offline validation |
@@ -62,7 +63,7 @@ Important fields:
 - usage: `prompt_tokens`, `cached_tokens`, `uncached_tokens`, `completion_tokens`, `reasoning_tokens`;
 - timing: `first_reasoning_ms`, `first_content_ms`, `ttft_ms`, `total_latency_ms`;
 - routing: `model_switched`, `model_switch_count`;
-- estimates: `predicted_cached_tokens`, `cache_estimate_source`;
+- estimates: `predicted_cached_tokens`, `cache_estimate_source`, `lookahead` decision details;
 - transport: `http_status`, `request_id`, `request_url_path`, Router headers;
 - raw provider data: `usage`, `usage_metrics`.
 

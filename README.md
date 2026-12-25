@@ -1,6 +1,6 @@
 # Step Router
 
-English · [简体中文](README.zh-CN.md) · [Runtime](docs/runtime.md) · [Experiment protocol](docs/experiment.md) · [Contributing](CONTRIBUTING.md)
+English · [简体中文](README.zh-CN.md) · [Runtime](docs/runtime.md) · [Experiment protocol](docs/experiment.md) · [Lookahead](docs/lookahead.md) · [Contributing](CONTRIBUTING.md)
 
 **When should a coding agent switch models if its current model already has a warm prompt cache?**
 
@@ -43,6 +43,7 @@ These estimates use the [price snapshot](step_router/experiment.py) and assume e
 | D | Alternate | S F S F |
 | E | Route by preset difficulty | S F F S |
 | F | Route by difficulty and estimated prefix reuse | Selected per turn |
+| G | Route by difficulty, prefix reuse, and one-step cache lookahead | Selected per turn |
 
 Compare the last turn of C with the last turn of A to investigate cache reuse after switching back. Compare E with F to isolate the effect of adding prefix estimates. The weighted hit rate is total cached tokens divided by total prompt tokens. Missing cache telemetry remains unknown.
 
@@ -57,7 +58,7 @@ python -m step_router cache --mock --groups A,C --history-mode fixed --tool-outp
 
 Both commands are offline. The defaults remain A–D, model-generated history, reasoning tasks, and no `reasoning_effort`. Live runs are serial, stop on the first failure, and never retry or fall back to another endpoint.
 
-Group names must be individual letters A–F. Dual-model plans reject identical provider model IDs before transport, while single-model A or B runs remain allowed. F-group routing estimates newly appended input, including tool output, before selecting a model and records the estimate separately from observed usage.
+Group names must be individual letters A–G. Dual-model plans reject identical provider model IDs before transport, while single-model A or B runs remain allowed. F-group routing estimates newly appended input, including tool output, before selecting a model and records the estimate separately from observed usage. G adds a configurable one-step future-cache penalty; it is enabled only by explicit `--groups G` and preserves the Step 5 capability floor.
 
 ## Plan a run
 
@@ -75,9 +76,9 @@ python -m step_router report path/to/cache-experiment.jsonl
 
 ## Local gateway
 
-Run the mock pipeline with `python -m step_router cache --mock --context-tokens 8192`. The optional Docker setup uses vLLM Semantic Router v0.5.0. The two aliases are static and `step-router-v2` currently selects Step 5. The Python experiment runner chooses the model in groups E and F.
+Run the mock pipeline with `python -m step_router cache --mock --context-tokens 8192`. The optional Docker setup uses vLLM Semantic Router v0.5.0. The two aliases are static and `step-router-v2` currently selects Step 5. The Python experiment runner chooses the model in groups E, F, and explicit-only G.
 
-See [runtime setup](docs/runtime.md), [architecture](docs/architecture.md) and the [experiment protocol](docs/experiment.md) before running a live experiment.
+See [runtime setup](docs/runtime.md), [architecture](docs/architecture.md), the [experiment protocol](docs/experiment.md), and the [lookahead design](docs/lookahead.md) before running a live experiment.
 
 ## Validation safeguards
 

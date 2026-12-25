@@ -6,7 +6,7 @@ STEP, FLASH = "step-5", "step-3.7-flash"
 ALIAS = {STEP: "stepthesis/step5", FLASH: "stepthesis/step37-flash"}
 PATTERNS = {"A": "SSSS", "B": "FFFF", "C": "SSFS", "D": "SFSF"}
 LABELS = {"A": "Step 5", "B": "Flash", "C": "Switch back", "D": "Alternate",
-          "E": "Per-turn", "F": "Cache-aware"}
+          "E": "Per-turn", "F": "Cache-aware", "G": "Cache-aware lookahead"}
 
 # Deliberately exogenous. The two policies see exactly the same task labels.
 # Each new turn replays a canonical transcript, never variable model output.
@@ -25,6 +25,20 @@ RATES = {STEP: (7.0, 0.70, 20.0), FLASH: (1.35, 0.27, 8.1)}
 def price(model, prompt, hit, output):
     cold, warm, generated = RATES[model]
     return ((prompt - hit) * cold + hit * warm + output * generated) / 1_000_000
+
+
+def cost_components(model, prompt, hit, output):
+    """Return CNY cost components using the per-million-token rate table."""
+    cold, warm, generated = RATES[model]
+    cached_input = hit * warm / 1_000_000
+    uncached_input = (prompt - hit) * cold / 1_000_000
+    output_cost = output * generated / 1_000_000
+    return {
+        "cached_input": cached_input,
+        "uncached_input": uncached_input,
+        "output": output_cost,
+        "total": cached_input + uncached_input + output_cost,
+    }
 
 
 @dataclass(frozen=True)

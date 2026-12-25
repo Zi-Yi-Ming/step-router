@@ -113,8 +113,9 @@ VLLM_SR_BIN=/path/to/vllm-sr python -m step_router router validate
 | D | Alternate | S F S F |
 | E | Preset per-turn complexity | S F F S |
 | F | Complexity threshold + prefix-cost estimate | dynamic |
+| G | Complexity threshold + prefix-cost + one-step cache lookahead | dynamic |
 
-E and F are research prototypes. No classifier is trained and no performance advantage is claimed.
+E, F, and G are research prototypes. No classifier is trained and no performance advantage is claimed. G is explicit-only and does not change the default A–F policy set.
 
 ## Cache experiment
 
@@ -132,6 +133,7 @@ Features:
 - independent transport, identity, completion, and cache-observability checks;
 - per-model conditional and unconditional cache statistics;
 - pre-routing F-group input estimates that include appended messages and tool output without double-counting history;
+- G-group one-step lookahead with configurable retention, return probability, output estimates, and switch threshold;
 - effective non-sensitive configuration in dry-run output and `run.json`.
 - serial execution and recorded request intervals;
 - direct or Router target;
@@ -183,5 +185,5 @@ The repository contains no credentials and no real experiment results.
 - The management API is not published by the default container command, avoiding host port 8080 conflicts.
 - Non-streaming requests cannot provide true TTFT.
 - Cache statistics are provider-specific and may be absent.
-- E/F policies use preset complexity and prefix-length estimates, not learned classifications.
+- E/F/G policies use preset complexity and prefix-length estimates, not learned classifications.
 - The current `step-router-v2` entrypoint is a fixed Step 5 baseline, not a dynamic router yet.
