@@ -746,8 +746,8 @@ python -m unittest discover -s tests -v
 - `python results/phase-4c-2/validate_runs.py`：`status=ok`，12 组运行（9 模型 + 3 R2）完整；
 - 三个模型 frozen quality evaluation：全部通过；
 - 三模型 automatic-only 与 overall comparison：均成功生成；
-- `python -m unittest discover -s tests -v`：**414 tests，OK**；
-- 未 commit、未 push、未创建 PR；现有未跟踪内部文档和 `nul` 保留。
+- `python -m unittest discover -s tests -v`：**416 tests，OK**；
+- 交付提交不包含内部 Review 文档、临时脚本/日志或 `nul`；这些工作区文件保留。
 
 ## 19. 最终选型建议
 
