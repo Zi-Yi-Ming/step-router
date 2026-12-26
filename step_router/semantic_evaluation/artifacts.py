@@ -34,10 +34,13 @@ def validate_sources(
     sources: Any, expected: dict[str, str], error_type: type[ValueError] = ValueError,
     names: Iterable[str] | None = None, hash_message: str = "fixture source hash mismatch for {name}",
 ) -> None:
-    if not isinstance(sources, dict) or set(sources) != set(expected):
+    ordered = sources if names is None else tuple(names)
+    if not isinstance(sources, dict) or not (
+        set(sources) == set(expected) == set(ordered)
+    ):
         raise error_type("fixture source set mismatch")
-    items = sources.items() if names is None else ((name, sources[name]) for name in names)
-    for name, source in items:
+    for name in ordered:
+        source = sources[name]
         if not isinstance(source, dict) or set(source) != {"path", "sha256"}:
             raise error_type(f"fixture source {name} must contain only path and sha256")
         path = source["path"]
