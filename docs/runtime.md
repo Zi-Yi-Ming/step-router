@@ -10,18 +10,26 @@ No real model request is required for development or tests. Mock and dry-run mod
 
 ## Quick start
 
-Python 3.12 and the declared PyYAML dependency for router-config validation:
+Use Python 3.12. The offline demo needs only the standard library; router commands need the declared PyYAML dependency.
 
 ```bash
+git clone https://github.com/Zi-Yi-Ming/step-router.git
+cd step-router
 python -m pip install -r requirements.txt
 python -m step_router demo
 python -m step_router decide --complexity 0.2 --prompt 31000 --step-cached 30000 --output 32
-python -m unittest discover -s tests -v
 ```
 
 The demo writes an interactive HTML report under `results/demo-*/report.html`.
 
-The offline demo needs only Python. Native `router validate` and `router start` additionally require PyYAML, the vLLM Semantic Router v0.5.0 CLI (`vllm-sr` on `PATH`, in a repository-local virtual environment, or selected by `VLLM_SR_BIN`), and a usable Docker daemon.
+| Command | Requirements |
+| --- | --- |
+| `python -m step_router demo` | Python 3.12; offline |
+| `python -m step_router router validate` | Python 3.12, PyYAML, and the `vllm-sr` 0.5.0 CLI |
+| `python -m step_router router start` | Python 3.12, PyYAML, a usable Docker daemon, and `STEP_PLAN_API_KEY` |
+| `python -m step_router router status` / `stop` | Docker; does not read `.env` |
+
+`router validate` runs `vllm-sr config validate --offline`. It does not start Docker or require a real Step Plan key. `router start` renders the configuration and runs the official Docker image directly; it does not require the host-side `vllm-sr` CLI.
 
 ## CLI
 
@@ -65,17 +73,28 @@ python -m step_router cache --target router --context-tokens 8192 --repeats 1 --
 Router lifecycle notes:
 
 - `start` and `validate` read `.env`; `status` and `stop` do not.
+- `validate` can use a validation-only key and does not require a real credential.
+- `start` requires `STEP_PLAN_API_KEY` and passes it to the container by environment-variable name.
 - CLI-started containers carry `step_router.owner=step-router`. `stop` verifies the container name, owner label, image, and full container ID before stopping or removing it.
 - Older containers without the owner label are not removed automatically. Inspect and migrate them manually only after confirming ownership.
 - A successful `start` means the container was created; service readiness is not checked.
+- `status` reports Docker container state, not HTTP service readiness. Wait until `127.0.0.1:8899` accepts connections before sending requests.
 
 ## Credentials
 
-Copy `.env.example` to `.env` and fill `STEP_PLAN_API_KEY`, or initialize it locally with hidden input:
+Set the key in the current Bash session:
+
+```bash
+export STEP_PLAN_API_KEY="your-step-plan-key"
+```
+
+Or initialize the ignored local `.env` file from PowerShell with hidden input:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/init_credentials.ps1
 ```
+
+You can also copy `.env.example` to `.env` and fill `STEP_PLAN_API_KEY` manually. A real key is required for `router start` and live Step Plan calls; offline validation can use a validation-only value.
 
 Rules:
 
@@ -92,10 +111,10 @@ Rules:
 
 ## vLLM Semantic Router
 
-The project uses the official stable runtime:
+The project uses the official stable runtime image for `router start`:
 
-- CLI: `vllm-sr 0.5.0`
 - Image: `ghcr.io/vllm-project/semantic-router/vllm-sr:v0.5.0`
+- Host CLI: `vllm-sr` 0.5.0, required only by `router validate`
 - Audited upstream checkout commit: `c0f9cd78f2b98a755d35aed97d2bb61c5aa4eadf`
 - Audited remote `main`: `d7b6cb690ede3902d5ed486abf032c503b86a9d7`
 
@@ -113,7 +132,7 @@ Entrypoints:
 
 The raw names `step-5` and `step-3.7-flash` are provider model IDs. Semantic Router v0.5.0 does not allow an entrypoint to reuse a configured backend model or provider model ID, so the explicit entrypoints use the `-explicit` suffix.
 
-Router offline validation requires `vllm-sr` on `PATH`, a repository-local virtual environment, or `VLLM_SR_BIN`:
+Router offline validation requires `vllm-sr` on `PATH`, in a repository-local virtual environment, or selected by `VLLM_SR_BIN`:
 
 ```bash
 VLLM_SR_BIN=/path/to/vllm-sr python -m step_router router validate
@@ -193,11 +212,11 @@ Never commit:
 - model weights;
 - Docker temporary files.
 
-The repository contains no credentials and no real experiment results.
+The repository contains no credentials or raw real-provider request/response logs. Research reports describe synthetic or mock-backed evaluations and state their limits.
 
 ## Known limitations
 
-- Native Windows cannot run `vllm-sr serve`; the project runs the supported Router image directly through Docker.
+- The supported runtime path runs the official Linux Router image through Docker; no host-side `vllm-sr serve` process is required.
 - The management API is not published by the default container command, avoiding host port 8080 conflicts.
 - Non-streaming requests cannot provide true TTFT.
 - Cache statistics are provider-specific and may be absent.
