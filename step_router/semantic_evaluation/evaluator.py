@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .metrics import build_comparisons, compute_metrics
+from .provenance import DERIVED_RECORD_KIND, identity_values_equal, validate_derived_record
 from .routing import (
     DIFFICULTIES,
     HYBRID_MODES,
@@ -390,14 +391,8 @@ def _reject_frozen_input_failures(failures: list[dict[str, Any]]) -> None:
     )
 
 
-def _identity_equal(field: str, observed: Any, expected: Any) -> bool:
-    if field == "model_id" and isinstance(observed, str) and isinstance(expected, str):
-        return observed == expected or ("/" not in observed and observed == expected.rsplit("/", 1)[-1])
-    return observed == expected
-
-
 def _validate_decision_identity_consistency(
-    case_id: str, record: dict[str, Any], expected_identity: dict[str, str]
+    case_id: str, record: dict[str, Any], expected_identity: dict[str, Any]
 ) -> None:
     for source_name in ("expected_model_identity", "observed_model_identity", "runtime_meta"):
         source = record.get(source_name)
@@ -411,7 +406,7 @@ def _validate_decision_identity_consistency(
             actual = source.get(field)
             if actual in (None, ""):
                 continue
-            if not _identity_equal(field, actual, expected):
+            if not identity_values_equal(field, actual, expected):
                 raise EvaluationError(
                     f"frozen policy decision {case_id}: {source_name}.{field} mismatch"
                 )
@@ -426,8 +421,8 @@ def _validate_decision_identity_consistency(
         meta_model = sources.get("meta")
         if payload_model not in (None, "") and meta_model not in (None, ""):
             if not (
-                _identity_equal("model_id", payload_model, meta_model)
-                or _identity_equal("model_id", meta_model, payload_model)
+                identity_values_equal("model_id", payload_model, meta_model)
+                or identity_values_equal("model_id", meta_model, payload_model)
             ):
                 raise EvaluationError(
                     f"frozen policy decision {case_id}: model_id_sources conflict"
@@ -436,7 +431,7 @@ def _validate_decision_identity_consistency(
             if actual in (None, ""):
                 continue
             expected = expected_identity.get("model_id")
-            if expected is not None and not _identity_equal("model_id", actual, expected):
+            if expected is not None and not identity_values_equal("model_id", actual, expected):
                 raise EvaluationError(
                     f"frozen policy decision {case_id}: model_id_sources.{source_name} mismatch"
                 )
@@ -563,11 +558,13 @@ def _validate_frozen_policy(
                 _require(model, "model_sha256", "frozen policy.model"), "frozen policy.model.model_sha256"
             ),
         }
-        expected_nested_identity = dict(expected_identity)
+        expected_nested_identity: dict[str, Any] = dict(expected_identity)
         if "manifest_sha256" in model:
             expected_nested_identity["manifest_sha256"] = _validate_sha256(
                 model["manifest_sha256"], "frozen policy.model.manifest_sha256"
             )
+        else:
+            expected_nested_identity["manifest_sha256"] = None
         decision_policy = _policy_mapping(policy, "decision", "frozen policy")
         input_view = _policy_string(decision_policy, "input_view", "frozen policy.decision")
         if input_view not in {"current-user", "request-json"}:
@@ -596,32 +593,6 @@ def _validate_frozen_policy(
                 expected_decision[key] = decision_policy[key]
         for record in selected_decisions:
             case_id = record.get("id", "<unknown>")
-            repeat_index = record.get("repeat_index")
-            if repeat_index is None:
-                raise EvaluationError(
-                    f"frozen policy decision {case_id}: missing repeat_index; identity is unverifiable"
-                )
-            if type(repeat_index) is not int or repeat_index != 0:
-                raise EvaluationError(
-                    f"frozen policy decision {case_id}: repeat_index must be 0"
-                )
-            for key, expected in {**expected_identity, **expected_decision}.items():
-                actual = record.get(key)
-                if actual is None:
-                    raise EvaluationError(
-                        f"frozen policy decision {case_id}: missing {key}; identity is unverifiable"
-                    )
-                if not _identity_equal(key, actual, expected):
-                    raise EvaluationError(f"frozen policy decision {case_id}: {key} mismatch")
-            if "manifest_sha256" in expected_nested_identity:
-                actual_manifest_sha256 = record.get("manifest_sha256")
-                if actual_manifest_sha256 not in (None, "") and actual_manifest_sha256 != expected_nested_identity["manifest_sha256"]:
-                    raise EvaluationError(
-                        f"frozen policy decision {case_id}: manifest_sha256 mismatch"
-                    )
-            _validate_decision_identity_consistency(
-                case_id, record, expected_nested_identity
-            )
             case = case_by_id[case_id]
             state = _decision_state(case, input_view)
             expected_prompt_hashes = {
@@ -632,6 +603,42 @@ def _validate_frozen_policy(
                 }),
                 _canonical_hash({"state": state, "questions": {"complexity": question}}),
             }
+            identity_record = record
+            if record.get("record_kind") == DERIVED_RECORD_KIND:
+                try:
+                    validate_derived_record(
+                        record, expected_nested_identity, expected_case_id=case_id, expected_repeat_index=0,
+                        expected_decision=expected_decision, expected_prompt_hashes=expected_prompt_hashes,
+                    )
+                except ValueError as exc:
+                    raise EvaluationError(str(exc)) from exc
+                identity_record = record["derived_verified_identity"]
+            repeat_index = record.get("repeat_index")
+            if repeat_index is None:
+                raise EvaluationError(
+                    f"frozen policy decision {case_id}: missing repeat_index; identity is unverifiable"
+                )
+            if type(repeat_index) is not int or repeat_index != 0:
+                raise EvaluationError(
+                    f"frozen policy decision {case_id}: repeat_index must be 0"
+                )
+            for key, expected in {**expected_identity, **expected_decision}.items():
+                actual = identity_record.get(key) if key in expected_identity else record.get(key)
+                if actual is None:
+                    raise EvaluationError(
+                        f"frozen policy decision {case_id}: missing {key}; identity is unverifiable"
+                    )
+                if not identity_values_equal(key, actual, expected):
+                    raise EvaluationError(f"frozen policy decision {case_id}: {key} mismatch")
+            if "manifest_sha256" in expected_nested_identity:
+                actual_manifest_sha256 = identity_record.get("manifest_sha256")
+                if actual_manifest_sha256 not in (None, "") and actual_manifest_sha256 != expected_nested_identity["manifest_sha256"]:
+                    raise EvaluationError(
+                        f"frozen policy decision {case_id}: manifest_sha256 mismatch"
+                    )
+            _validate_decision_identity_consistency(
+                case_id, record, expected_nested_identity
+            )
             actual_prompt_hash = record.get("prompt_hash")
             if actual_prompt_hash is None:
                 raise EvaluationError(

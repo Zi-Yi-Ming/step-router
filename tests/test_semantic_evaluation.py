@@ -26,6 +26,27 @@ MODEL_REVISION = "unit-test"
 MODEL_SHA256 = "a" * 64
 QUESTION_PROFILE = "unit-test-profile"
 INPUT_VIEW = "current-user"
+NO_MANIFEST_MODELS = {
+    "vela": {
+        "id": "vllm-sr/Vela-2.0-0.3B",
+        "revision": "a3209a50dc3ebd7e3b7520440d8fba666000f4c4",
+        "model_sha256": "7e786f91413961d76a8b85318f70fea1509124fe33709a8c12d6badf8d2ccda4",
+    },
+    "pico": {
+        "id": "vllm-sr/vela3.1-pico-150m",
+        "revision": "dad77ad7a83c884b3e608a58c13cf25beba00803",
+        "model_sha256": "d3421c0e7d3510bb438179369402a6e1c6ada6bdab7aa217e630e4dee380c268",
+    },
+}
+CANONICAL_QUESTION = {
+    "type": "choice",
+    "instructions": "How difficult is this request to answer well?",
+    "criteria": {
+        "easy": "straightforward retrieval, rewriting or formatting",
+        "medium": "several steps of reasoning or a moderate amount of code or analysis",
+        "hard": "advanced multi-step reasoning or specialized expertise",
+    },
+}
 QUESTION_TEMPLATE = {
     "type": "choice",
     "instructions": "Synthetic difficulty question",
@@ -620,7 +641,104 @@ def write_policy(tmp, dataset_path, policy=None):
     return path
 
 
+def write_no_manifest_inputs(tmp, profile):
+    root = Path(__file__).resolve().parents[1]
+    case_row = case("a")
+    dataset_path = Path(tmp) / "cases.json"
+    dataset_path.write_text(json.dumps(dataset([case_row])), encoding="utf-8")
+    policy = json.loads(
+        (root / f"config/semantic-routing-{profile}-policy.json").read_text(encoding="utf-8")
+    )
+    policy["dataset"].update({
+        "version": "unit-test-v1",
+        "sha256": hashlib.sha256(dataset_path.read_bytes()).hexdigest(),
+    })
+    policy_path = Path(tmp) / f"{profile}-policy.json"
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    question = CANONICAL_QUESTION
+    identity = NO_MANIFEST_MODELS[profile]
+    record = decision(
+        case_row["id"],
+        model_id=identity["id"],
+        revision=identity["revision"],
+        model_sha256=identity["model_sha256"],
+        question_profile="upstream-canonical",
+        input_view="current-user",
+        class_order=["easy", "medium", "hard"],
+        confidence_definition="choice_margin_normalized",
+        prompt_hash=canonical_hash({
+            "state": case_row["messages"][0]["content"],
+            "questions": {"complexity": question},
+            "options": {"return_meta": True},
+        }),
+        manifest_sha256=None,
+        expected_model_identity=dict(identity),
+        observed_model_identity=dict(identity),
+        runtime_meta=dict(identity),
+    )
+    decisions_path = Path(tmp) / f"{profile}-decisions.jsonl"
+    decisions_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    return dataset_path, policy_path, decisions_path
+
+
 class FrozenPolicyTests(unittest.TestCase):
+    def test_frozen_policy_accepts_vela_and_pico_without_manifest_hashes(self):
+        revisions = {"vela": "phase-4c-2-vela-v1", "pico": "phase-4c-2-pico-v1"}
+        for profile, revision in revisions.items():
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
+                dataset_path, policy_path, decisions_path = write_no_manifest_inputs(tmp, profile)
+                run = run_evaluation(
+                    dataset_path, Path(tmp) / "out", strategies=["R3"],
+                    decisions_path=decisions_path, policy_path=policy_path, dry_run=True,
+                )
+                self.assertEqual(run["evaluation_mode"], "frozen_policy")
+                self.assertEqual(run["policy"]["validation"], "verified")
+                self.assertEqual(run["policy"]["policy_revision"], revision)
+                self.assertEqual(run["status_counts"]["R3"]["ok"], 1)
+                self.assertEqual(
+                    run["strategy_config"]["R3"]["mapping"],
+                    {"easy": FLASH, "medium": STEP, "hard": STEP},
+                )
+
+    def test_frozen_vela_and_pico_policies_reject_wrong_decision_identity(self):
+        for profile in NO_MANIFEST_MODELS:
+            other_profile = "pico" if profile == "vela" else "vela"
+            other_identity = NO_MANIFEST_MODELS[other_profile]
+            mismatches = {
+                "model_id": other_identity["id"],
+                "revision": other_identity["revision"],
+                "model_sha256": other_identity["model_sha256"],
+                "prompt_hash": "0" * 64,
+            }
+            for field, value in mismatches.items():
+                with self.subTest(profile=profile, field=field), tempfile.TemporaryDirectory() as tmp:
+                    dataset_path, policy_path, decisions_path = write_no_manifest_inputs(tmp, profile)
+                    record = json.loads(decisions_path.read_text(encoding="utf-8"))
+                    record[field] = value
+                    decisions_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                    with self.assertRaisesRegex(EvaluationError, field):
+                        run_evaluation(
+                            dataset_path, Path(tmp) / "out", strategies=["R3"],
+                            decisions_path=decisions_path, policy_path=policy_path, dry_run=True,
+                        )
+
+    def test_frozen_policy_without_manifest_rejects_observed_manifest_hash(self):
+        for profile in NO_MANIFEST_MODELS:
+            for source in ("top_level", "expected_model_identity", "observed_model_identity", "runtime_meta"):
+                with self.subTest(profile=profile, source=source), tempfile.TemporaryDirectory() as tmp:
+                    dataset_path, policy_path, decisions_path = write_no_manifest_inputs(tmp, profile)
+                    record = json.loads(decisions_path.read_text(encoding="utf-8"))
+                    if source == "top_level":
+                        record["manifest_sha256"] = "f" * 64
+                    else:
+                        record[source]["manifest_sha256"] = "f" * 64
+                    decisions_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                    with self.assertRaisesRegex(EvaluationError, "manifest_sha256"):
+                        run_evaluation(
+                            dataset_path, Path(tmp) / "out", strategies=["R3"],
+                            decisions_path=decisions_path, policy_path=policy_path, dry_run=True,
+                        )
+
     def test_frozen_r2_accepts_rule_baseline_record_format_including_explicit_static_routes(self):
         root = Path(__file__).resolve().parents[1]
         cases = json.loads(
