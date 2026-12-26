@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
-from pathlib import Path, PurePosixPath
+from functools import partial
+from pathlib import Path
 from typing import Any
 
+from .artifacts import load_json, sha256_bytes, validate_sources
 from .routing import DIFFICULTIES, FLASH, MODELS, STEP
 from .vela_comparison import build_comparison
 
@@ -84,24 +84,8 @@ class RecheckError(ValueError):
     """Raised when the dataset or sanitized fixture fails validation."""
 
 
-def _sha256(value: bytes) -> str:
-    return hashlib.sha256(value).hexdigest()
-
-
-def _load_json(path: Path, label: str) -> tuple[Any, str]:
-    try:
-        value = path.read_bytes()
-    except OSError as exc:
-        raise RecheckError(f"cannot read {label}: {exc}") from exc
-    try:
-        parsed = json.loads(value.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RecheckError(f"invalid {label} JSON: {exc}") from exc
-    return parsed, _sha256(value)
-
-
-def _valid_hash(value: Any) -> bool:
-    return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+_load_json = partial(load_json, error_type=RecheckError)
+_sha256 = sha256_bytes
 
 
 def _validate_policies(root: Path, fixture: dict[str, Any], expected: dict[str, dict[str, Any]]) -> None:
@@ -124,24 +108,6 @@ def _validate_policies(root: Path, fixture: dict[str, Any], expected: dict[str, 
             raise RecheckError(f"cannot read {model} policy: {exc}") from exc
         if _sha256(raw) != expected_policy["sha256"]:
             raise RecheckError(f"{model} policy file hash mismatch")
-
-
-def _validate_sources(fixture: dict[str, Any], expected: dict[str, str]) -> None:
-    sources = fixture.get("sources")
-    if not isinstance(sources, dict) or set(sources) != set(SOURCE_NAMES):
-        raise RecheckError("fixture source set mismatch")
-    for name in SOURCE_NAMES:
-        source = sources[name]
-        if not isinstance(source, dict) or set(source) != {"path", "sha256"}:
-            raise RecheckError(f"fixture source {name} must contain only path and sha256")
-        path = source["path"]
-        if not isinstance(path, str) or not path or "\\" in path:
-            raise RecheckError(f"fixture source {name} path must be a relative POSIX path")
-        posix = PurePosixPath(path)
-        if posix.is_absolute() or ".." in posix.parts or ":" in path:
-            raise RecheckError(f"fixture source {name} path must be repository-relative")
-        if source["sha256"] != expected[name] or not _valid_hash(source["sha256"]):
-            raise RecheckError(f"fixture source {name} hash mismatch")
 
 
 def _validate_records(fixture: dict[str, Any], cases: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -268,7 +234,10 @@ def build_report(
         raise RecheckError(f"expected {expected_case_count} held-out test cases")
     root = dataset_path.resolve().parents[3]
     _validate_policies(root, fixture, expected_policies)
-    _validate_sources(fixture, expected_source_hashes)
+    validate_sources(
+        fixture.get("sources"), expected_source_hashes, RecheckError, SOURCE_NAMES,
+        "fixture source {name} hash mismatch",
+    )
     records = _validate_records(fixture, cases)
 
     def run(*, automatic_only):

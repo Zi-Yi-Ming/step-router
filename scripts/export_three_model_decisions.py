@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from pathlib import Path
@@ -10,6 +9,14 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from step_router.semantic_evaluation.artifacts import (
+    canonical_hash,
+    index_rows,
+    json_bytes,
+    jsonl_bytes,
+    sha256_bytes,
+    verified_bytes,
+)
 from step_router.semantic_evaluation.provenance import (
     validate_derived_record,
     validate_observation_identity,
@@ -85,81 +92,16 @@ class ExportError(ValueError):
     """Raised when observations cannot be exported safely."""
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _canonical_hash(value: Any) -> str:
-    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _verified_bytes(root: Path, relative_path: str, expected_hash: str) -> bytes:
-    path = root / relative_path
-    try:
-        value = path.read_bytes()
-    except OSError as exc:
-        raise ExportError(f"cannot read source {relative_path}: {exc}") from exc
-    if hashlib.sha256(value).hexdigest() != expected_hash:
-        raise ExportError(f"source hash mismatch for {relative_path}")
-    return value
-
-
-def _json_bytes(value: bytes, label: str) -> Any:
-    try:
-        return json.loads(value.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ExportError(f"invalid JSON in {label}: {exc}") from exc
-
-
-def _jsonl_bytes(value: bytes, label: str) -> list[dict[str, Any]]:
-    rows = []
-    try:
-        lines = value.decode("utf-8").splitlines()
-    except UnicodeDecodeError as exc:
-        raise ExportError(f"invalid UTF-8 in {label}: {exc}") from exc
-    for line_number, line in enumerate(lines, 1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ExportError(f"invalid JSON in {label}:{line_number}: {exc}") from exc
-        if not isinstance(row, dict):
-            raise ExportError(f"{label}:{line_number}: expected an object")
-        rows.append(row)
-    return rows
-
-
-def _index_rows(rows: list[dict[str, Any]], label: str, expected_ids: set[str]) -> dict[str, dict[str, Any]]:
-    indexed = {}
-    for row in rows:
-        case_id = row.get("id")
-        if not isinstance(case_id, str) or not case_id:
-            raise ExportError(f"{label}: missing or invalid case id")
-        if case_id in indexed:
-            raise ExportError(f"{label}: duplicate case id {case_id}")
-        if case_id not in expected_ids:
-            raise ExportError(f"{label}: unknown case id {case_id}")
-        if row.get("repeat_index") != 0:
-            raise ExportError(f"{label}: only repeat_index 0 is supported")
-        if row.get("status") != "ok":
-            raise ExportError(f"{label}: {case_id} is not successful")
-        indexed[case_id] = row
-    missing = sorted(expected_ids - set(indexed))
-    if missing:
-        raise ExportError(f"{label}: missing case ids: {', '.join(missing)}")
-    return indexed
+def _validate_indexed_observation(row: dict[str, Any], case_id: str, label: str) -> None:
+    if row.get("repeat_index") != 0:
+        raise ExportError(f"{label}: only repeat_index 0 is supported")
+    if row.get("status") != "ok":
+        raise ExportError(f"{label}: {case_id} is not successful")
 
 
 def _policy_binding(root: Path, model: str, expected: dict[str, Any]) -> dict[str, Any]:
-    path = root / expected["path"]
-    raw = _verified_bytes(root, expected["path"], expected["sha256"])
-    policy = _json_bytes(raw, expected["path"])
+    raw = verified_bytes(root, expected["path"], expected["sha256"], ExportError)
+    policy = json_bytes(raw, expected["path"], ExportError)
     if not isinstance(policy, dict) or policy.get("policy_revision") != expected["revision"]:
         raise ExportError(f"{model}: policy revision mismatch")
     policy_model = policy.get("model")
@@ -194,7 +136,7 @@ def _policy_binding(root: Path, model: str, expected: dict[str, Any]) -> dict[st
                    for value in question["criteria"].values())):
         raise ExportError(f"{model}: policy decision criteria mismatch")
     prompt_sha256 = decision.get("prompt_sha256")
-    if prompt_sha256 != _canonical_hash({"question": question}):
+    if prompt_sha256 != canonical_hash({"question": question}):
         raise ExportError(f"{model}: policy decision prompt_sha256 mismatch")
     return {
         "path": expected["path"],
@@ -221,12 +163,12 @@ def _expected_prompt_hashes(case: dict[str, Any], policy: dict[str, Any]) -> set
             raise ExportError(f"{case.get('id')}: policy current-user input has no user message")
     question = policy["question"]
     return {
-        _canonical_hash({
+        canonical_hash({
             "state": state,
             "questions": {"complexity": question},
             "options": {"return_meta": True},
         }),
-        _canonical_hash({"state": state, "questions": {"complexity": question}}),
+        canonical_hash({"state": state, "questions": {"complexity": question}}),
     }
 
 
@@ -279,7 +221,7 @@ def export_fixture(
         raise ExportError("source path names do not match the three-model export schema")
 
     dataset_raw = (root / DATASET_PATH).read_bytes()
-    dataset = _json_bytes(dataset_raw, DATASET_PATH)
+    dataset = json_bytes(dataset_raw, DATASET_PATH, ExportError)
     if not isinstance(dataset, dict) or not isinstance(dataset.get("cases"), list):
         raise ExportError("dataset must contain a cases list")
     cases = [case for case in dataset["cases"] if case.get("split") == "test"]
@@ -289,8 +231,24 @@ def export_fixture(
         raise ExportError("dataset contains duplicate case ids")
 
     policies = {model: _policy_binding(root, model, expected_policies[model]) for model in MODELS}
-    sources = {name: _jsonl_bytes(_verified_bytes(root, paths[name], expected_hashes[name]), paths[name]) for name in SOURCE_NAMES}
-    indexed = {name: _index_rows(rows, name, expected_ids) for name, rows in sources.items()}
+    sources = {
+        name: jsonl_bytes(
+            verified_bytes(root, paths[name], expected_hashes[name], ExportError),
+            paths[name],
+            ExportError,
+        )
+        for name in SOURCE_NAMES
+    }
+    indexed = {
+        name: index_rows(
+            rows,
+            name,
+            expected_ids,
+            ExportError,
+            validate=lambda row, case_id, label=name: _validate_indexed_observation(row, case_id, label),
+        )
+        for name, rows in sources.items()
+    }
 
     records = []
     for case_id in sorted(expected_ids):
@@ -330,7 +288,7 @@ def export_fixture(
     fixture = {
         "schema_version": 1,
         "dataset_version": dataset["dataset_version"],
-        "dataset_sha256": hashlib.sha256(dataset_raw).hexdigest(),
+        "dataset_sha256": sha256_bytes(dataset_raw),
         "record_kind": "predictions_not_ground_truth",
         "repeat_handling": "One repeat_index=0 prediction per held-out case; technical repeats are not independent samples.",
         "statement": "Records are model/router predictions, not ground truth. Labels are joined from cases.json only at recheck time.",

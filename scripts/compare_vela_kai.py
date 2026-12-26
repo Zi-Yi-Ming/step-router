@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import sys
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from step_router.semantic_evaluation.artifacts import sha256_file
 from step_router.semantic_evaluation.routing import EvaluationError
 from step_router.semantic_evaluation.vela_comparison import CONTROL_NAMES, build_comparison
 
@@ -66,14 +66,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resamples", type=positive_int, default=5000)
     parser.add_argument("--seed", type=int, default=20261225)
     return parser
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:

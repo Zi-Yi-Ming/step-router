@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
+from functools import partial
 from itertools import combinations
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from scripts import bootstrap_semantic_metrics as bootstrap
 
+from .artifacts import load_json, sha256_bytes, validate_sources
 from .metrics import _difficulty_metrics, _routing_metrics
 from .routing import DIFFICULTIES, FLASH, MODELS, STEP
 
@@ -71,24 +71,8 @@ class RecheckError(ValueError):
     """Raised when the two recheck inputs fail validation."""
 
 
-def _sha256(value: bytes) -> str:
-    return hashlib.sha256(value).hexdigest()
-
-
-def _load_json(path: Path, label: str) -> tuple[Any, str]:
-    try:
-        value = path.read_bytes()
-    except OSError as exc:
-        raise RecheckError(f"cannot read {label}: {exc}") from exc
-    try:
-        parsed = json.loads(value.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RecheckError(f"invalid {label} JSON: {exc}") from exc
-    return parsed, _sha256(value)
-
-
-def _valid_hash(value: Any) -> bool:
-    return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+_load_json = partial(load_json, error_type=RecheckError)
+_sha256 = sha256_bytes
 
 
 def _validate_policy(fixture: dict[str, Any], expected: dict[str, Any]) -> None:
@@ -109,23 +93,6 @@ def _validate_policy(fixture: dict[str, Any], expected: dict[str, Any]) -> None:
         raise RecheckError("fixture policy binding mismatch")
     if fixture.get("model") != expected["model"]:
         raise RecheckError("fixture model binding mismatch")
-
-
-def _validate_sources(fixture: dict[str, Any], expected: dict[str, str]) -> None:
-    sources = fixture.get("sources")
-    if not isinstance(sources, dict) or set(sources) != set(expected):
-        raise RecheckError("fixture source set mismatch")
-    for name, source in sources.items():
-        if not isinstance(source, dict) or set(source) != {"path", "sha256"}:
-            raise RecheckError(f"fixture source {name} must contain only path and sha256")
-        path = source["path"]
-        if not isinstance(path, str) or not path or "\\" in path:
-            raise RecheckError(f"fixture source {name} path must be a relative POSIX path")
-        posix = PurePosixPath(path)
-        if posix.is_absolute() or ".." in posix.parts or ":" in path:
-            raise RecheckError(f"fixture source {name} path must be repository-relative")
-        if source["sha256"] != expected[name] or not _valid_hash(source["sha256"]):
-            raise RecheckError(f"fixture source hash mismatch for {name}")
 
 
 def _validate_dataset(dataset: Any, fixture: dict[str, Any], expected_case_count: int) -> list[dict[str, Any]]:
@@ -378,7 +345,7 @@ def _family_bootstrap(cases: list[dict[str, Any]], by: dict[tuple[str, str], dic
             "shared_resampling_indices_across_strategies_and_metrics": True,
             "repeat_handling": "One prediction per case; technical repeats are not independent samples.",
             "implementation": "scripts/bootstrap_semantic_metrics.py",
-            "sha256": hashlib.sha256(Path(bootstrap.__file__).read_bytes()).hexdigest(),
+            "sha256": _sha256(Path(bootstrap.__file__).read_bytes()),
         },
         "results": results,
     }
@@ -415,7 +382,7 @@ def build_report(
     if dataset_hash != expected_sources.get("dataset"):
         raise RecheckError("dataset source hash mismatch")
     _validate_policy(fixture, expected_policy)
-    _validate_sources(fixture, expected_sources)
+    validate_sources(fixture.get("sources"), expected_sources, RecheckError)
     cases = _validate_dataset(dataset, fixture, expected_case_count)
     records = _validate_records(fixture, cases)
     by = _prediction_rows(cases, records)

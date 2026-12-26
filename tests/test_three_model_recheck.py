@@ -221,6 +221,40 @@ class ThreeModelRecheckTests(unittest.TestCase):
             self.assertEqual(report["overall"]["error_set_analysis"]["preferred_mismatch"]["totals"]["pico"], 2)
             self.assertEqual(report["performance_status"], "unknown_not_in_fixture")
 
+    def test_recheck_rejects_extra_source_present_in_fixture_and_expected_hashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture, hashes, policies = export_tiny(root)
+            value = json.loads(fixture.read_text(encoding="utf-8"))
+            value["sources"]["extra"] = {"path": "extra.jsonl", "sha256": "invalid"}
+            hashes["extra"] = "invalid"
+            write_json(fixture, value)
+            with self.assertRaisesRegex(recheck.RecheckError, "fixture source set mismatch"):
+                recheck.build_report(
+                    root / "tests/fixtures/semantic_routing/cases.json", fixture,
+                    resamples=1, expected_fixture_sha256=sha256(fixture),
+                    expected_source_hashes=hashes, expected_policies=policies,
+                    expected_case_count=4,
+                    expected_dataset_sha256=sha256(root / "tests/fixtures/semantic_routing/cases.json"),
+                )
+
+    def test_recheck_rejects_fixed_source_missing_from_fixture_and_expected_hashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture, hashes, policies = export_tiny(root)
+            value = json.loads(fixture.read_text(encoding="utf-8"))
+            value["sources"].pop("pico_native")
+            hashes.pop("pico_native")
+            write_json(fixture, value)
+            with self.assertRaisesRegex(recheck.RecheckError, "fixture source set mismatch"):
+                recheck.build_report(
+                    root / "tests/fixtures/semantic_routing/cases.json", fixture,
+                    resamples=1, expected_fixture_sha256=sha256(fixture),
+                    expected_source_hashes=hashes, expected_policies=policies,
+                    expected_case_count=4,
+                    expected_dataset_sha256=sha256(root / "tests/fixtures/semantic_routing/cases.json"),
+                )
+
     def test_checked_in_recheck_metadata_and_quality_bootstrap_stability(self):
         report = recheck.build_report(
             ROOT / "tests/fixtures/semantic_routing/cases.json",

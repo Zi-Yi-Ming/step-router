@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from step_router.semantic_evaluation.artifacts import (
+    index_rows,
+    json_bytes,
+    jsonl_bytes,
+    sha256_bytes,
+    verified_bytes,
+)
+
 FLASH = "step-3.7-flash"
 STEP = "step-5"
 DIFFICULTIES = ("easy", "medium", "hard")
@@ -43,71 +52,11 @@ class ExportError(ValueError):
     """Raised when recorded observations cannot be exported safely."""
 
 
-def sha256_bytes(value: bytes) -> str:
-    return hashlib.sha256(value).hexdigest()
-
-
-def _verified_bytes(root: Path, relative_path: str, expected_hash: str) -> bytes:
-    path = root / relative_path
-    try:
-        value = path.read_bytes()
-    except OSError as exc:
-        raise ExportError(f"cannot read source {relative_path}: {exc}") from exc
-    actual_hash = sha256_bytes(value)
-    if actual_hash != expected_hash:
-        raise ExportError(
-            f"source hash mismatch for {relative_path}: expected {expected_hash}, got {actual_hash}"
-        )
-    return value
-
-
-def _json_bytes(value: bytes, relative_path: str) -> Any:
-    try:
-        return json.loads(value.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ExportError(f"invalid JSON in {relative_path}: {exc}") from exc
-
-
-def _jsonl_bytes(value: bytes, relative_path: str) -> list[dict[str, Any]]:
-    rows = []
-    try:
-        lines = value.decode("utf-8").splitlines()
-    except UnicodeDecodeError as exc:
-        raise ExportError(f"invalid UTF-8 in {relative_path}: {exc}") from exc
-    for line_number, line in enumerate(lines, 1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ExportError(f"invalid JSON in {relative_path}:{line_number}: {exc}") from exc
-        if not isinstance(row, dict):
-            raise ExportError(f"{relative_path}:{line_number}: expected an object")
-        rows.append(row)
-    return rows
-
-
 def _record_id(row: dict[str, Any], source: str, *, prediction: bool = False) -> str:
     value = row.get("case", {}).get("id") if prediction else row.get("id")
     if not isinstance(value, str) or not value:
         raise ExportError(f"{source}: missing or invalid case id")
     return value
-
-
-def _index_rows(rows: list[dict[str, Any]], source: str, expected_ids: set[str],
-                *, prediction: bool = False) -> dict[str, dict[str, Any]]:
-    indexed = {}
-    for row in rows:
-        case_id = _record_id(row, source, prediction=prediction)
-        if case_id in indexed:
-            raise ExportError(f"{source}: duplicate case id {case_id}")
-        if case_id not in expected_ids:
-            raise ExportError(f"{source}: unknown case id {case_id}")
-        indexed[case_id] = row
-    missing = sorted(expected_ids - set(indexed))
-    if missing:
-        raise ExportError(f"{source}: missing case ids: {', '.join(missing)}")
-    return indexed
 
 
 def _require_model(value: Any, context: str) -> str:
@@ -170,17 +119,19 @@ def export_fixture(
         raise ExportError("expected source hash names do not match the export schema")
 
     raw = {
-        name: _verified_bytes(root, path, expected_hashes[name])
+        name: verified_bytes(root, path, expected_hashes[name], ExportError, detailed_hash=True)
         for name, path in SOURCE_PATHS.items()
     }
-    policy_bytes = _verified_bytes(root, POLICY_PATH, expected_policy["sha256"])
-    policy = _json_bytes(policy_bytes, POLICY_PATH)
+    policy_bytes = verified_bytes(
+        root, POLICY_PATH, expected_policy["sha256"], ExportError, detailed_hash=True,
+    )
+    policy = json_bytes(policy_bytes, POLICY_PATH, ExportError)
     if not isinstance(policy, dict):
         raise ExportError("frozen policy must be a JSON object")
     policy_hash = sha256_bytes(policy_bytes)
     binding = _policy_binding(policy, expected_policy, policy_hash)
 
-    dataset = _json_bytes(raw["dataset"], SOURCE_PATHS["dataset"])
+    dataset = json_bytes(raw["dataset"], SOURCE_PATHS["dataset"], ExportError)
     if not isinstance(dataset, dict) or not isinstance(dataset.get("cases"), list):
         raise ExportError("dataset must contain a cases list")
     if dataset.get("dataset_version") != expected_policy["dataset_version"]:
@@ -196,10 +147,14 @@ def export_fixture(
     case_by_id = {case["id"]: case for case in cases}
     expected_ids = set(case_by_id)
 
-    r2 = _index_rows(_jsonl_bytes(raw["r2"], SOURCE_PATHS["r2"]), "r2", expected_ids)
-    native = _index_rows(_jsonl_bytes(raw["native"], SOURCE_PATHS["native"]), "native", expected_ids)
-    kai = _index_rows(_jsonl_bytes(raw["kai"], SOURCE_PATHS["kai"]), "kai", expected_ids)
-    prediction_rows = _jsonl_bytes(raw["predictions"], SOURCE_PATHS["predictions"])
+    r2 = index_rows(jsonl_bytes(raw["r2"], SOURCE_PATHS["r2"], ExportError), "r2", expected_ids, ExportError)
+    native = index_rows(
+        jsonl_bytes(raw["native"], SOURCE_PATHS["native"], ExportError), "native", expected_ids, ExportError,
+    )
+    kai = index_rows(
+        jsonl_bytes(raw["kai"], SOURCE_PATHS["kai"], ExportError), "kai", expected_ids, ExportError,
+    )
+    prediction_rows = jsonl_bytes(raw["predictions"], SOURCE_PATHS["predictions"], ExportError)
     predictions = {strategy: {} for strategy in STRATEGIES}
     for row in prediction_rows:
         strategy = row.get("strategy")
