@@ -283,6 +283,45 @@ class FrozenDerivedIdentityTests(unittest.TestCase):
                         decisions_path=self.write_decisions(derived), policy_path=self.policy, dry_run=True,
                     )
 
+    def test_frozen_evaluator_rejects_original_manifest_conflict(self):
+        derived = derived_record(self.record)
+        derived["manifest_sha256"] = "0" * 64
+        derived["original_runtime_observation"]["manifest_sha256"] = "0" * 64
+        with self.assertRaisesRegex(EvaluationError, "manifest_sha256"):
+            run_evaluation(
+                self.dataset, self.root / "out", strategies=["R3"],
+                decisions_path=self.write_decisions(derived), policy_path=self.policy, dry_run=True,
+            )
+
+    def test_frozen_evaluator_rejects_supplemental_manifest_conflict(self):
+        derived = derived_record(self.record)
+        derived["supplemental_identity_evidence"]["supplemental_observation"]["manifest_sha256"] = "0" * 64
+        with self.assertRaisesRegex(EvaluationError, "manifest_sha256"):
+            run_evaluation(
+                self.dataset, self.root / "out", strategies=["R3"],
+                decisions_path=self.write_decisions(derived), policy_path=self.policy, dry_run=True,
+            )
+
+    def test_frozen_evaluator_rejects_missing_derived_and_evidence_manifest(self):
+        derived = derived_record(self.record)
+        derived["derived_verified_identity"].pop("manifest_sha256")
+        derived["supplemental_identity_evidence"]["identity"].pop("manifest_sha256")
+        with self.assertRaisesRegex(EvaluationError, "manifest_sha256"):
+            run_evaluation(
+                self.dataset, self.root / "out", strategies=["R3"],
+                decisions_path=self.write_decisions(derived), policy_path=self.policy, dry_run=True,
+            )
+
+    def test_frozen_evaluator_rejects_supplemental_nested_manifest_conflict(self):
+        derived = derived_record(self.record)
+        supplemental = derived["supplemental_identity_evidence"]["supplemental_observation"]
+        supplemental["observed_model_identity"]["manifest_sha256"] = "0" * 64
+        with self.assertRaisesRegex(EvaluationError, "manifest_sha256"):
+            run_evaluation(
+                self.dataset, self.root / "out", strategies=["R3"],
+                decisions_path=self.write_decisions(derived), policy_path=self.policy, dry_run=True,
+            )
+
     def test_frozen_evaluator_rejects_unmarked_missing_revision(self):
         with self.assertRaisesRegex(ValueError, "revision"):
             run_evaluation(

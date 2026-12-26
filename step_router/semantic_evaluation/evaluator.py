@@ -607,7 +607,7 @@ def _validate_frozen_policy(
             if record.get("record_kind") == DERIVED_RECORD_KIND:
                 try:
                     validate_derived_record(
-                        record, expected_identity, expected_case_id=case_id, expected_repeat_index=0,
+                        record, expected_nested_identity, expected_case_id=case_id, expected_repeat_index=0,
                         expected_decision=expected_decision, expected_prompt_hashes=expected_prompt_hashes,
                     )
                 except ValueError as exc:
