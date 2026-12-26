@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 import importlib.metadata
 import json
 import platform
@@ -12,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .artifacts import canonical_hash as _canonical_hash, sha256_file
 from .metrics import build_comparisons, compute_metrics
 from .provenance import DERIVED_RECORD_KIND, identity_values_equal, validate_derived_record
 from .routing import (
@@ -152,13 +152,7 @@ def select_cases(dataset: dict[str, Any], split: str) -> list[dict[str, Any]]:
 
 
 def file_hash(path: str | Path | None) -> str | None:
-    if path is None:
-        return None
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return None if path is None else sha256_file(Path(path))
 
 
 def load_jsonl(path: str | Path, kind: str) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
@@ -329,11 +323,6 @@ def _validate_sha256(value: Any, context: str) -> str:
             or any(char not in "0123456789abcdef" for char in value)):
         raise EvaluationError(f"{context}: expected a lowercase SHA-256 hex digest")
     return value
-
-
-def _canonical_hash(value: Any) -> str:
-    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _native_request_body(case: dict[str, Any]) -> dict[str, Any]:
