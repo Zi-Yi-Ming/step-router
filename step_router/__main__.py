@@ -8,24 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
 
-from . import client, __version__
-from .experiment import (
-    FLASH, STEP, TRACE, Decision, choose, fixture, price, select_model, summarize, transcript,
-)
-from .report import write_report
-from .importer import load_rows
-from . import cache, router, verify
-
-
-def plan(cmd, target, policies):
-    if cmd == "smoke":
-        targets = ["direct", "router"] if target == "both" else [target]
-        for endpoint in targets:
-            for model in (STEP, FLASH):
-                yield endpoint, endpoint + "-" + model, model
-    else:
-        for group in ("ABCDEF" if policies or cmd == "demo" else "ABCD"):
-            yield target, group, None
+from . import __version__
 
 
 def simulate(model, prompt, seen):
@@ -36,6 +19,7 @@ def simulate(model, prompt, seen):
 
 
 def run_group(endpoint, group, fixed, run_id, size_k, keys):
+    from .experiment import TRACE, Decision, choose, fixture, price, transcript
     tag = f"{run_id}-{group}"
     base = fixture(tag, size_k) if not fixed else None
     previous = last_end = None
@@ -55,6 +39,7 @@ def run_group(endpoint, group, fixed, run_id, size_k, keys):
             data = simulate(model, estimate, seen)
             gap = None
         else:
+            from . import client
             data = client.call(endpoint, model, messages, tag, keys[endpoint])
         last_end = perf_counter()
         prompt, cached, output = (data[k] for k in ("prompt", "cached", "output"))
@@ -82,6 +67,7 @@ def decide(argv):
     parser.add_argument("--flash-cached", type=int, default=0)
     parser.add_argument("--output", type=int, default=32)
     args = parser.parse_args(argv)
+    from .experiment import FLASH, STEP, select_model
     try:
         decision, costs = select_model(args.complexity, args.prompt, {
             STEP: args.step_cached, FLASH: args.flash_cached}, args.output)
@@ -97,6 +83,9 @@ def import_report(argv):
     parser.add_argument("input", type=Path)
     parser.add_argument("--out", type=Path, default=Path("results"))
     args = parser.parse_args(argv)
+    from .importer import load_rows
+    from .report import write_report
+    from .experiment import summarize
     try:
         rows, skipped = load_rows(args.input)
     except (OSError, ValueError) as exc:
@@ -116,16 +105,27 @@ def import_report(argv):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    return _dispatch(argv)
+
+
+def _dispatch(argv):
     if argv[:1] == ["router"]:
+        from . import router
         return router.main(argv[1:])
     if argv[:1] == ["verify"]:
+        from . import verify
         return verify.main(argv[1:])
     if argv[:1] == ["cache"]:
+        from . import cache
         return cache.main(argv[1:])
     if argv[:1] == ["report"]:
         return import_report(argv[1:])
     if argv[:1] == ["decide"]:
         return decide(argv[1:])
+    return _run_lab(argv)
+
+
+def _run_lab(argv):
     parser = argparse.ArgumentParser(description="Step Router | cache-aware routing lab",
                                      epilog="More commands: decide --help (single turn), report --help (JSONL import)")
     parser.add_argument("cmd", choices=["demo", "smoke", "probe"])
@@ -141,6 +141,19 @@ def main(argv=None):
         parser.error("probe one endpoint at a time")
     if args.cmd != "probe" and args.policies:
         parser.error("--policies is only used with probe")
+
+    from .experiment import FLASH, STEP, TRACE, summarize
+
+    def plan(cmd, target, policies):
+        if cmd == "smoke":
+            targets = ["direct", "router"] if target == "both" else [target]
+            for endpoint in targets:
+                for model in (STEP, FLASH):
+                    yield endpoint, endpoint + "-" + model, model
+        else:
+            for group in ("ABCDEF" if policies or cmd == "demo" else "ABCD"):
+                yield target, group, None
+
     target = args.target or {"demo": "simulation", "smoke": "both", "probe": "direct"}[args.cmd]
     jobs = list(plan(args.cmd, target, args.policies))
     limit = sum(1 if model else len(TRACE) for _, _, model in jobs)
@@ -149,8 +162,10 @@ def main(argv=None):
         print("Groups:", ", ".join(group for _, group, _ in jobs))
         print("Use --live to run. No automatic retries or endpoint fallback.")
         return 0
+    from .report import write_report
     keys = {}
     if args.live:
+        from . import client
         try:
             keys = client.credentials({ep for ep, _, _ in jobs})
         except (ValueError, EOFError, OSError) as exc:
@@ -158,6 +173,7 @@ def main(argv=None):
                   type(exc).__name__, file=sys.stderr)
             return 2
     if args.cmd == "probe" and args.live:
+        from . import cache
         probe_env = client.load_project_env(Path.cwd())
         if target == "direct":
             probe_env["STEP_PLAN_API_KEY"] = keys["direct"]

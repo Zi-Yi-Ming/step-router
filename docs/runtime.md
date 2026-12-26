@@ -62,6 +62,13 @@ python -m step_router cache --target direct --context-tokens 8192 --repeats 1 --
 python -m step_router cache --target router --context-tokens 8192 --repeats 1 --stream
 ```
 
+Router lifecycle notes:
+
+- `start` and `validate` read `.env`; `status` and `stop` do not.
+- CLI-started containers carry `step_router.owner=step-router`. `stop` verifies the container name, owner label, image, and full container ID before stopping or removing it.
+- Older containers without the owner label are not removed automatically. Inspect and migrate them manually only after confirming ownership.
+- A successful `start` means the container was created; service readiness is not checked.
+
 ## Credentials
 
 Copy `.env.example` to `.env` and fill `STEP_PLAN_API_KEY`, or initialize it locally with hidden input:

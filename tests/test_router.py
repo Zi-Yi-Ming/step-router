@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import io
+import json
+import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from step_router import router
 from step_router.router import (
     build_docker_command,
     cleanup_owned_container,
@@ -24,6 +29,33 @@ MOCK_ENV = {
     "STEP5_MODEL_ID": "mock-step-5",
     "STEP37_FLASH_MODEL_ID": "mock-flash",
 }
+
+FULL_CONTAINER_ID = "sha256:" + "a" * 64
+EXPECTED_OWNER_LABEL = "step_router.owner"
+EXPECTED_OWNER_VALUE = "step-router"
+
+
+def inspection_result(
+    *,
+    name: str = router.CONTAINER,
+    owner_label: str = EXPECTED_OWNER_LABEL,
+    owner_value: str | None = EXPECTED_OWNER_VALUE,
+    image: str = router.IMAGE,
+    state: str = "running",
+    container_id: str = FULL_CONTAINER_ID,
+) -> subprocess.CompletedProcess:
+    labels = {} if owner_value is None else {owner_label: owner_value}
+    payload = [{
+        "Id": container_id,
+        "Name": "/" + name.lstrip("/"),
+        "Config": {"Image": image, "Labels": labels},
+        "State": {"Status": state},
+    }]
+    return subprocess.CompletedProcess([], 0, stdout=json.dumps(payload), stderr="")
+
+
+def failed_inspection(message: str, returncode: int = 1) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess([], returncode, stdout="", stderr=message)
 
 
 class RouterTests(unittest.TestCase):
@@ -70,24 +102,44 @@ class RouterTests(unittest.TestCase):
         self.assertIn("step_router.integration=run-123", command)
 
     def test_cleanup_does_not_touch_container_with_different_owner(self):
-        inspect = subprocess.CompletedProcess([], 0, stdout="other-run\n", stderr="")
-        with patch("step_router.router._docker", return_value=inspect) as docker:
+        inspect = inspection_result(
+            owner_label="step_router.integration", owner_value="other-run",
+        )
+        with patch("step_router.router._docker", return_value=inspect) as docker, redirect_stderr(io.StringIO()):
             cleanup_owned_container("user-container", "step_router.integration", "run-123")
         self.assertEqual(docker.call_count, 1)
 
+    def test_cleanup_legacy_container_prints_migration_hint(self):
+        inspect = inspection_result(
+            name="owned-container", owner_label="step_router.integration", owner_value=None,
+        )
+        with patch("step_router.router._docker", return_value=inspect) as docker, redirect_stderr(
+            io.StringIO(),
+        ) as stderr:
+            self.assertFalse(cleanup_owned_container(
+                "owned-container", "step_router.integration", "run-123",
+            ))
+        self.assertEqual(docker.call_count, 1)
+        message = stderr.getvalue().lower()
+        self.assertIn("manual", message)
+        self.assertIn("migrat", message)
+        self.assertIn("docker inspect", message)
+
     def test_cleanup_removes_owned_container(self):
         results = [
-            subprocess.CompletedProcess([], 0, stdout="run-123\n", stderr=""),
+            inspection_result(name="owned-container", owner_label="step_router.integration", owner_value="run-123"),
             subprocess.CompletedProcess([], 0, stdout="", stderr=""),
             subprocess.CompletedProcess([], 0, stdout="", stderr=""),
         ]
         with patch("step_router.router._docker", side_effect=results) as docker:
             cleanup_owned_container("owned-container", "step_router.integration", "run-123")
         self.assertEqual(docker.call_count, 3)
+        self.assertEqual(docker.call_args_list[1].args[0], ["docker", "stop", FULL_CONTAINER_ID])
+        self.assertEqual(docker.call_args_list[2].args[0], ["docker", "rm", FULL_CONTAINER_ID])
 
     def test_cleanup_reports_container_stop_failure(self):
         results = [
-            subprocess.CompletedProcess([], 0, stdout="run-123\n"),
+            inspection_result(name="owned-container", owner_label="step_router.integration", owner_value="run-123"),
             subprocess.CompletedProcess([], 1, stdout="", stderr="stop failed"),
         ]
         with patch("step_router.router._docker", side_effect=results) as docker:
@@ -99,14 +151,22 @@ class RouterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config_dir = Path(tmp)
             rendered = config_dir / "router.runtime.yaml"
+            project_runtime = Path("config/router.runtime.yaml")
+            existed = project_runtime.exists()
+            original = project_runtime.read_bytes() if existed else None
             with patch("step_router.router.render_config", return_value=rendered) as render, patch(
                 "step_router.router._docker",
-                side_effect=[subprocess.CompletedProcess([], 1, stdout="", stderr=""), subprocess.CompletedProcess([], 0, stdout="container-id", stderr="")],
+                side_effect=[
+                    failed_inspection("Error: No such object: isolated-container"),
+                    subprocess.CompletedProcess([], 0, stdout="container-id", stderr=""),
+                ],
             ):
                 code = start_router(env, "isolated-container", config_dir=config_dir)
             self.assertEqual(code, 0)
             self.assertEqual(render.call_args.args[1], rendered)
-            self.assertFalse((Path("config") / "router.runtime.yaml").exists())
+            self.assertEqual(project_runtime.exists(), existed)
+            if original is not None:
+                self.assertEqual(project_runtime.read_bytes(), original)
 
     def test_paid_api_path_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -115,6 +175,328 @@ class RouterTests(unittest.TestCase):
                     "STEP_PLAN_BASE_URL": "https://api.stepfun.com/v1",
                     "STEP_PLAN_API_KEY": "secret-key",
                 })
+
+
+class DockerLifecycleSafetyTests(unittest.TestCase):
+    def test_cli_start_passes_project_owner_label(self):
+        with patch("step_router.router.load_project_env", return_value=MOCK_ENV), patch(
+            "step_router.router.start_router", return_value=0,
+        ) as start:
+            self.assertEqual(router.main(["start"]), 0)
+        self.assertEqual(
+            start.call_args.kwargs.get("labels"),
+            {EXPECTED_OWNER_LABEL: EXPECTED_OWNER_VALUE},
+        )
+
+    def test_start_router_preserves_custom_label_without_project_owner(self):
+        env = {"STEP_PLAN_API_KEY": "secret-key"}
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dir = Path(tmp)
+            with patch("step_router.router.render_config", return_value=config_dir / "router.runtime.yaml"), patch(
+                "step_router.router._docker",
+                side_effect=[
+                    failed_inspection("Error: No such object: custom-container"),
+                    subprocess.CompletedProcess([], 0, stdout="container-id", stderr=""),
+                ],
+            ) as docker, redirect_stdout(io.StringIO()):
+                self.assertEqual(start_router(
+                    env,
+                    "custom-container",
+                    config_dir=config_dir,
+                    labels={"step_router.integration": "run-123"},
+                ), 0)
+        command = docker.call_args_list[1].args[0]
+        self.assertIn("step_router.integration=run-123", command)
+        self.assertNotIn(f"{EXPECTED_OWNER_LABEL}={EXPECTED_OWNER_VALUE}", command)
+
+    def test_start_router_reports_readiness_not_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dir = Path(tmp)
+            with patch("step_router.router.render_config", return_value=config_dir / "router.runtime.yaml"), patch(
+                "step_router.router._docker",
+                side_effect=[
+                    failed_inspection("Error: No such container: step-router"),
+                    subprocess.CompletedProcess([], 0, stdout="container-id", stderr=""),
+                ],
+            ), redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(start_router(
+                    {"STEP_PLAN_API_KEY": "secret-key"}, config_dir=config_dir,
+                ), 0)
+        self.assertIn("readiness", stdout.getvalue().lower())
+        self.assertIn("not checked", stdout.getvalue().lower())
+
+    def test_start_router_only_creates_after_explicit_missing_inspection(self):
+        cases = [
+            ("Error: No such object: step-router", True, "does not exist"),
+            ("Error: No such container: step-router", True, "does not exist"),
+            ("Cannot connect to the Docker daemon", False, "daemon"),
+            ("permission denied while connecting to Docker", False, "permission"),
+            ("unexpected inspect failure", False, "inspect"),
+        ]
+        for message, should_start, expected_output in cases:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as tmp:
+                config_dir = Path(tmp)
+                with patch("step_router.router.render_config", return_value=config_dir / "router.runtime.yaml") as render, patch(
+                    "step_router.router._docker",
+                    side_effect=[
+                        failed_inspection(message),
+                        subprocess.CompletedProcess([], 0, stdout="container-id", stderr=""),
+                    ],
+                ) as docker, redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()):
+                    code = start_router({"STEP_PLAN_API_KEY": "secret-key"}, config_dir=config_dir)
+                self.assertEqual(code, 0 if should_start else 1)
+                self.assertEqual(render.call_count, 1 if should_start else 0)
+                self.assertEqual(docker.call_count, 2 if should_start else 1)
+                if not should_start:
+                    self.assertIn(expected_output, stderr.getvalue().lower())
+
+    def test_start_router_does_not_create_when_container_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dir = Path(tmp)
+            with patch("step_router.router.render_config") as render, patch(
+                "step_router.router._docker", return_value=inspection_result(),
+            ) as docker, redirect_stderr(io.StringIO()) as stderr:
+                code = start_router({"STEP_PLAN_API_KEY": "secret-key"}, config_dir=config_dir)
+        self.assertEqual(code, 1)
+        render.assert_not_called()
+        self.assertEqual(docker.call_count, 1)
+        self.assertIn("already exists", stderr.getvalue())
+
+    def test_start_router_reports_missing_docker_cli(self):
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "step_router.router._docker", side_effect=FileNotFoundError,
+        ), redirect_stderr(io.StringIO()) as stderr:
+            try:
+                code = start_router(
+                    {"STEP_PLAN_API_KEY": "secret-key"}, config_dir=Path(tmp),
+                )
+            except FileNotFoundError:
+                self.fail("start_router must report a missing Docker CLI without raising")
+        self.assertEqual(code, 1)
+        self.assertIn("Docker CLI not found", stderr.getvalue())
+
+    def test_stop_uses_full_container_id_after_validation(self):
+        results = [
+            inspection_result(),
+            subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+            subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+        ]
+        with patch("step_router.router._docker", side_effect=results) as docker, redirect_stdout(io.StringIO()):
+            self.assertEqual(router.stop_router(), 0)
+        self.assertEqual(docker.call_args_list[0].args[0], ["docker", "inspect", router.CONTAINER])
+        self.assertEqual(docker.call_args_list[1].args[0], ["docker", "stop", FULL_CONTAINER_ID])
+        self.assertEqual(docker.call_args_list[2].args[0], ["docker", "rm", FULL_CONTAINER_ID])
+
+    def test_stop_rejects_short_container_id_without_stopping(self):
+        inspected = inspection_result(container_id="sha256:abcd")
+        with patch("step_router.router._docker", return_value=inspected) as docker, redirect_stderr(
+            io.StringIO(),
+        ) as stderr:
+            self.assertEqual(router.stop_router(), 1)
+        self.assertEqual(docker.call_count, 1)
+        self.assertIn("full container id", stderr.getvalue().lower())
+
+    def test_stop_rejects_unsafe_inspection_without_stopping(self):
+        cases = [
+            (inspection_result(name="other-container"), "name"),
+            (inspection_result(owner_value=None), "manual"),
+            (inspection_result(owner_value="other-owner"), "owner label"),
+            (inspection_result(image="other/image:latest"), "image"),
+        ]
+        for inspected, expected_output in cases:
+            with self.subTest(expected_output=expected_output), patch(
+                "step_router.router._docker", return_value=inspected,
+            ) as docker, redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(router.stop_router(), 1)
+            self.assertEqual(docker.call_count, 1)
+            self.assertEqual(docker.call_args.args[0][:2], ["docker", "inspect"])
+            self.assertIn(expected_output, stderr.getvalue().lower())
+
+    def test_stop_explains_legacy_container_migration(self):
+        with patch("step_router.router._docker", return_value=inspection_result(owner_value=None)), redirect_stderr(
+            io.StringIO(),
+        ) as stderr:
+            self.assertEqual(router.stop_router(), 1)
+        message = stderr.getvalue().lower()
+        self.assertIn("manual", message)
+        self.assertIn("migrat", message)
+        self.assertIn("docker inspect", message)
+
+    def test_stop_classifies_inspect_failures(self):
+        cases = [
+            (failed_inspection("Error: No such object: step-router"), "does not exist"),
+            (failed_inspection("Cannot connect to the Docker daemon at unix:///var/run/docker.sock"), "daemon unavailable"),
+            (failed_inspection(
+                "failed to connect to the Docker API at npipe:////./pipe/dockerDesktopLinuxEngine; "
+                "check if the path is correct and if the daemon is running: "
+                "open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified."
+            ), "daemon unavailable"),
+            (failed_inspection("permission denied while trying to connect to the Docker daemon socket"), "permission denied"),
+            (failed_inspection("unexpected inspect failure"), "inspect"),
+        ]
+        for inspected, expected_output in cases:
+            with self.subTest(expected_output=expected_output), patch(
+                "step_router.router._docker", return_value=inspected,
+            ) as docker, redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(router.stop_router(), 1)
+            self.assertEqual(docker.call_count, 1)
+            self.assertIn(expected_output, stderr.getvalue().lower())
+            self.assertNotIn("not running", stderr.getvalue().lower())
+
+    def test_stop_reports_missing_docker_cli(self):
+        with patch("step_router.router._docker", side_effect=FileNotFoundError), redirect_stderr(
+            io.StringIO(),
+        ) as stderr:
+            try:
+                code = router.stop_router()
+            except FileNotFoundError:
+                self.fail("stop_router must report a missing Docker CLI without raising")
+        self.assertEqual(code, 1)
+        self.assertIn("Docker CLI not found", stderr.getvalue())
+
+    def test_stop_reports_docker_execution_permission_error(self):
+        with patch("step_router.router._docker", side_effect=PermissionError), redirect_stderr(
+            io.StringIO(),
+        ) as stderr:
+            try:
+                code = router.stop_router()
+            except PermissionError:
+                self.fail("stop_router must report a Docker execution permission error without raising")
+        self.assertEqual(code, 1)
+        self.assertIn("permission denied", stderr.getvalue().lower())
+
+    def test_status_distinguishes_running_and_exited(self):
+        for state in ("running", "exited"):
+            with self.subTest(state=state), patch(
+                "step_router.router._docker", return_value=inspection_result(state=state),
+            ), redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(router.status_router(), 0)
+            output = stdout.getvalue().lower()
+            self.assertIn(state, output)
+            if state == "exited":
+                self.assertIn("not running", output)
+
+    def test_status_rejects_same_name_container_from_another_owner(self):
+        with patch("step_router.router._docker", return_value=inspection_result(owner_value="other-owner")), redirect_stderr(
+            io.StringIO(),
+        ) as stderr:
+            self.assertEqual(router.status_router(), 1)
+        self.assertIn("owner label", stderr.getvalue().lower())
+
+    def test_status_does_not_report_every_inspect_failure_as_not_running(self):
+        cases = [
+            (failed_inspection("Error: No such object: step-router"), "does not exist"),
+            (failed_inspection("Cannot connect to the Docker daemon"), "daemon"),
+            (failed_inspection("permission denied"), "permission"),
+        ]
+        for inspected, expected_output in cases:
+            with self.subTest(expected_output=expected_output), patch(
+                "step_router.router._docker", return_value=inspected,
+            ), redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(router.status_router(), 1)
+            self.assertIn(expected_output, stderr.getvalue().lower())
+
+    def test_stop_and_status_do_not_load_project_env_or_resolve_key(self):
+        for action in ("stop", "status"):
+            with self.subTest(action=action), patch(
+                "step_router.router.load_project_env", return_value={},
+            ) as load_env, patch("step_router.router.resolve_api_key") as resolve_key, patch(
+                "step_router.router._docker", return_value=inspection_result(),
+            ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(router.main([action]), 0)
+            load_env.assert_not_called()
+            resolve_key.assert_not_called()
+
+    def test_stop_and_status_work_with_broken_env_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env").write_text("this is not a valid env line\n", encoding="utf-8")
+            for action in ("stop", "status"):
+                with self.subTest(action=action), patch.object(router, "ROOT", root), patch(
+                    "step_router.router._docker", return_value=inspection_result(),
+                ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    code = None
+                    try:
+                        code = router.main([action])
+                    except ValueError:
+                        self.fail(f"{action} must not parse a broken .env file")
+                self.assertEqual(code, 0)
+
+    def test_docker_subprocess_uses_process_environment_not_project_env(self):
+        project_env = {
+            "STEP_PLAN_API_KEY": "secret-key",
+            "STEP_PLAN_BASE_URL": MOCK_BASE_URL,
+            "DOCKER_HOST": "tcp://project-daemon:2375",
+            "DOCKER_CONTEXT": "project-context",
+        }
+        process_env = {
+            "PATH": "process-path",
+            "DOCKER_HOST": "unix:///real-docker.sock",
+            "DOCKER_CONTEXT": "real-context",
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, process_env, clear=True,
+        ), patch("step_router.router.render_config", return_value=Path(tmp) / "router.runtime.yaml"), patch(
+            "step_router.router.subprocess.run",
+            side_effect=[
+                failed_inspection("Error: No such object: step-router"),
+                subprocess.CompletedProcess([], 0, stdout="container-id", stderr=""),
+            ],
+        ) as run, redirect_stdout(io.StringIO()):
+            self.assertEqual(start_router(project_env, config_dir=Path(tmp)), 0)
+        inspect_env = run.call_args_list[0].kwargs["env"]
+        start_env = run.call_args_list[1].kwargs["env"]
+        self.assertIsNotNone(inspect_env)
+        self.assertEqual(inspect_env["DOCKER_HOST"], process_env["DOCKER_HOST"])
+        self.assertEqual(inspect_env["DOCKER_CONTEXT"], process_env["DOCKER_CONTEXT"])
+        self.assertNotIn("STEP_PLAN_API_KEY", inspect_env)
+        self.assertEqual(start_env["DOCKER_HOST"], process_env["DOCKER_HOST"])
+        self.assertEqual(start_env["DOCKER_CONTEXT"], process_env["DOCKER_CONTEXT"])
+        self.assertEqual(start_env["STEP_PLAN_API_KEY"], "secret-key")
+        self.assertNotIn("STEP_PLAN_BASE_URL", start_env)
+
+    def test_validate_subprocess_only_adds_validation_variables(self):
+        project_env = {
+            **MOCK_ENV,
+            "DOCKER_HOST": "tcp://project-daemon:2375",
+            "DOCKER_CONTEXT": "project-context",
+        }
+        process_env = {
+            "PATH": "process-path",
+            "DOCKER_HOST": "unix:///real-docker.sock",
+            "DOCKER_CONTEXT": "real-context",
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, process_env, clear=True,
+        ), patch("step_router.router.find_cli", return_value="vllm-sr"), patch(
+            "step_router.router.render_config", return_value=Path(tmp) / "router.runtime.yaml",
+        ), patch(
+            "step_router.router.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, stdout="valid", stderr=""),
+        ) as run:
+            result = router.validate_config(project_env)
+        self.assertTrue(result["valid"])
+        validation_env = run.call_args.kwargs["env"]
+        self.assertEqual(validation_env["DOCKER_HOST"], process_env["DOCKER_HOST"])
+        self.assertEqual(validation_env["DOCKER_CONTEXT"], process_env["DOCKER_CONTEXT"])
+        self.assertEqual(validation_env["STEP_PLAN_API_KEY"], MOCK_ENV["STEP_PLAN_API_KEY"])
+        self.assertEqual(validation_env["STEP_PLAN_BASE_URL"], MOCK_ENV["STEP_PLAN_BASE_URL"])
+
+    def test_cleanup_refuses_unsafe_inspection(self):
+        cases = [
+            inspection_result(name="other-container", owner_label="step_router.integration", owner_value="run-123"),
+            inspection_result(owner_label="step_router.integration", owner_value=None),
+            inspection_result(owner_label="step_router.integration", owner_value="other-run"),
+            inspection_result(owner_label="step_router.integration", owner_value="run-123", image="other/image"),
+        ]
+        for inspected in cases:
+            with self.subTest(inspected=inspected.stdout), patch(
+                "step_router.router._docker", return_value=inspected,
+            ) as docker, redirect_stderr(io.StringIO()):
+                self.assertFalse(cleanup_owned_container(
+                    "owned-container", "step_router.integration", "run-123",
+                ))
+            self.assertEqual(docker.call_count, 1)
 
 
 class BackendYamlValidationTests(unittest.TestCase):
