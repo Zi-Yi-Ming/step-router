@@ -315,7 +315,7 @@ def _validated_container_id(
             f"container {container_name} image {image!r} does not match expected image {IMAGE!r}; refusing to modify it",
         )
     container_id = inspection.get("Id")
-    if not isinstance(container_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", container_id):
+    if not isinstance(container_id, str) or not re.fullmatch(r"[0-9a-f]{64}", container_id):
         raise _DockerError("inspect", f"Docker inspect did not return a full container ID for {container_name}")
     return container_id
 

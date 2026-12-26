@@ -30,7 +30,8 @@ MOCK_ENV = {
     "STEP37_FLASH_MODEL_ID": "mock-flash",
 }
 
-FULL_CONTAINER_ID = "sha256:" + "a" * 64
+FULL_CONTAINER_ID = "a" * 64
+IMAGE_ID = "sha256:" + "b" * 64
 EXPECTED_OWNER_LABEL = "step_router.owner"
 EXPECTED_OWNER_VALUE = "step-router"
 
@@ -47,6 +48,7 @@ def inspection_result(
     labels = {} if owner_value is None else {owner_label: owner_value}
     payload = [{
         "Id": container_id,
+        "Image": IMAGE_ID,
         "Name": "/" + name.lstrip("/"),
         "Config": {"Image": image, "Labels": labels},
         "State": {"Status": state},
@@ -103,6 +105,7 @@ class RouterTests(unittest.TestCase):
 
     def test_cleanup_does_not_touch_container_with_different_owner(self):
         inspect = inspection_result(
+            name="user-container",
             owner_label="step_router.integration", owner_value="other-run",
         )
         with patch("step_router.router._docker", return_value=inspect) as docker, redirect_stderr(io.StringIO()):
@@ -126,16 +129,18 @@ class RouterTests(unittest.TestCase):
         self.assertIn("docker inspect", message)
 
     def test_cleanup_removes_owned_container(self):
-        results = [
-            inspection_result(name="owned-container", owner_label="step_router.integration", owner_value="run-123"),
-            subprocess.CompletedProcess([], 0, stdout="", stderr=""),
-            subprocess.CompletedProcess([], 0, stdout="", stderr=""),
-        ]
-        with patch("step_router.router._docker", side_effect=results) as docker:
-            cleanup_owned_container("owned-container", "step_router.integration", "run-123")
-        self.assertEqual(docker.call_count, 3)
-        self.assertEqual(docker.call_args_list[1].args[0], ["docker", "stop", FULL_CONTAINER_ID])
-        self.assertEqual(docker.call_args_list[2].args[0], ["docker", "rm", FULL_CONTAINER_ID])
+        for label in ("step_router.integration", "step_router.semantic_capture"):
+            with self.subTest(label=label):
+                results = [
+                    inspection_result(name="owned-container", owner_label=label, owner_value="run-123"),
+                    subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+                    subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+                ]
+                with patch("step_router.router._docker", side_effect=results) as docker:
+                    cleanup_owned_container("owned-container", label, "run-123")
+                self.assertEqual(docker.call_count, 3)
+                self.assertEqual(docker.call_args_list[1].args[0], ["docker", "stop", FULL_CONTAINER_ID])
+                self.assertEqual(docker.call_args_list[2].args[0], ["docker", "rm", FULL_CONTAINER_ID])
 
     def test_cleanup_reports_container_stop_failure(self):
         results = [
@@ -287,14 +292,20 @@ class DockerLifecycleSafetyTests(unittest.TestCase):
         self.assertEqual(docker.call_args_list[1].args[0], ["docker", "stop", FULL_CONTAINER_ID])
         self.assertEqual(docker.call_args_list[2].args[0], ["docker", "rm", FULL_CONTAINER_ID])
 
-    def test_stop_rejects_short_container_id_without_stopping(self):
-        inspected = inspection_result(container_id="sha256:abcd")
-        with patch("step_router.router._docker", return_value=inspected) as docker, redirect_stderr(
-            io.StringIO(),
-        ) as stderr:
-            self.assertEqual(router.stop_router(), 1)
-        self.assertEqual(docker.call_count, 1)
-        self.assertIn("full container id", stderr.getvalue().lower())
+    def test_stop_rejects_invalid_container_id_without_stopping(self):
+        cases = {
+            "short": "a" * 63,
+            "empty": "",
+            "non_hex": "g" * 64,
+            "image_digest": IMAGE_ID,
+        }
+        for case, container_id in cases.items():
+            with self.subTest(case=case), patch(
+                "step_router.router._docker", return_value=inspection_result(container_id=container_id),
+            ) as docker, redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(router.stop_router(), 1)
+            self.assertEqual(docker.call_count, 1)
+            self.assertIn("full container id", stderr.getvalue().lower())
 
     def test_stop_rejects_unsafe_inspection_without_stopping(self):
         cases = [
@@ -484,13 +495,14 @@ class DockerLifecycleSafetyTests(unittest.TestCase):
 
     def test_cleanup_refuses_unsafe_inspection(self):
         cases = [
-            inspection_result(name="other-container", owner_label="step_router.integration", owner_value="run-123"),
-            inspection_result(owner_label="step_router.integration", owner_value=None),
-            inspection_result(owner_label="step_router.integration", owner_value="other-run"),
-            inspection_result(owner_label="step_router.integration", owner_value="run-123", image="other/image"),
+            ("name", inspection_result(name="other-container", owner_label="step_router.integration", owner_value="run-123")),
+            ("missing_owner", inspection_result(name="owned-container", owner_label="step_router.integration", owner_value=None)),
+            ("wrong_owner", inspection_result(name="owned-container", owner_label="step_router.integration", owner_value="other-run")),
+            ("wrong_image", inspection_result(name="owned-container", owner_label="step_router.integration", owner_value="run-123", image="other/image")),
+            ("invalid_id", inspection_result(name="owned-container", owner_label="step_router.integration", owner_value="run-123", container_id=IMAGE_ID)),
         ]
-        for inspected in cases:
-            with self.subTest(inspected=inspected.stdout), patch(
+        for case, inspected in cases:
+            with self.subTest(case=case), patch(
                 "step_router.router._docker", return_value=inspected,
             ) as docker, redirect_stderr(io.StringIO()):
                 self.assertFalse(cleanup_owned_container(
