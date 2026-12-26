@@ -47,19 +47,36 @@ Use Python 3.12 and install the declared dependency:
 python -m pip install -r requirements.txt
 ```
 
-`router validate` additionally requires the vLLM Semantic Router v0.5.0 CLI (`vllm-sr` on `PATH`, in a repository-local virtual environment, or selected by `VLLM_SR_BIN`). It runs offline and does not require Docker or a real Step Plan key.
+Optional offline configuration validation requires the vLLM Semantic Router v0.5.0 CLI (`vllm-sr` on `PATH`, in a repository-local virtual environment, or selected by `VLLM_SR_BIN`). It runs offline, does not require Docker or a real Step Plan key, and is not a prerequisite for `router start`.
+
+```bash
+python -m step_router router validate
+```
 
 `router start` requires a usable Docker daemon and `STEP_PLAN_API_KEY`. It uses the official Docker image directly and does not require the host-side `vllm-sr` CLI. See [runtime setup](runtime.md) for credential options.
 
 ```bash
 export STEP_PLAN_API_KEY=...
-python -m step_router router validate
-python -m step_router router start
-python -m step_router router status
-python -m step_router router stop
 ```
 
-A successful `start` means the container was created; service readiness is not checked. `status` reports container state only. Wait until the service accepts connections before sending requests.
+Start and inspect the router:
+
+```bash
+python -m step_router router start
+python -m step_router router status
+```
+
+A successful `start` means the container was created; service readiness is not checked. `status` reports container state only. Check local HTTP readiness:
+
+```bash
+curl -fsS http://127.0.0.1:8899/v1/models
+```
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8899/v1/models
+```
+
+The returned model list should contain `step-router`. If the container was just started, wait and retry. This check only proves that the local HTTP service and entrypoint are reachable; it does not prove that the upstream API Key is valid or that a real model request will succeed.
 
 The rendered configuration is parsed as safe YAML and checked before Docker starts. Every `providers.models[].backend_refs[]` entry must contain a valid endpoint matching the configured Step Plan base URL; malformed structures and duplicate YAML keys are rejected. Production mode accepts only:
 
@@ -70,6 +87,8 @@ https://api.stepfun.com/step_plan/v1
 The router does not fall back to the ordinary paid API or an international endpoint.
 
 ## OpenAI Chat Completions
+
+The following request uses the configured Step Plan backend and consumes real Step Plan quota. The default loopback listener does not configure gateway authentication.
 
 ```bash
 curl http://127.0.0.1:8899/v1/chat/completions \
@@ -92,7 +111,11 @@ For a pinned model:
 }
 ```
 
-This request uses the configured Step Plan backend and consumes real Step Plan quota. The default loopback listener does not configure gateway authentication.
+After finishing client requests, stop and remove the container:
+
+```bash
+python -m step_router router stop
+```
 
 ## Inspect the selected model
 

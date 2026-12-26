@@ -25,11 +25,35 @@ The demo writes an interactive HTML report under `results/demo-*/report.html`.
 | Command | Requirements |
 | --- | --- |
 | `python -m step_router demo` | Python 3.12; offline |
-| `python -m step_router router validate` | Python 3.12, PyYAML, and the `vllm-sr` 0.5.0 CLI |
 | `python -m step_router router start` | Python 3.12, PyYAML, a usable Docker daemon, and `STEP_PLAN_API_KEY` |
-| `python -m step_router router status` / `stop` | Docker; does not read `.env` |
+| `python -m step_router router status` | Docker; does not read `.env` |
 
-`router validate` runs `vllm-sr config validate --offline`. It does not start Docker or require a real Step Plan key. `router start` renders the configuration and runs the official Docker image directly; it does not require the host-side `vllm-sr` CLI.
+Optional offline configuration validation is separate from startup:
+
+```bash
+python -m step_router router validate
+```
+
+`router validate` runs `vllm-sr config validate --offline` and requires the host-side `vllm-sr` 0.5.0 CLI. It does not start Docker or require a real Step Plan key, and it is not a prerequisite for `router start`. `router start` renders the configuration and runs the official Docker image directly without that CLI.
+
+Start and inspect the router:
+
+```bash
+python -m step_router router start
+python -m step_router router status
+```
+
+A successful `start` means the container was created, not that the service is ready. Check local HTTP readiness:
+
+```bash
+curl -fsS http://127.0.0.1:8899/v1/models
+```
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8899/v1/models
+```
+
+The returned model list should contain `step-router`. If the container was just started, wait and retry. This check only proves that the local HTTP service and entrypoint are reachable; it does not prove that the upstream API Key is valid or that a real model request will succeed.
 
 ## CLI
 
@@ -49,36 +73,39 @@ python -m step_router report path/to/cache-experiment.jsonl
 
 ### Runtime commands
 
-The `verify` command without `--check-only` and the `cache` command without `--mock` or `--dry-run` make live calls when configured. They can use subscription quota. To test offline, use the commands marked below.
+Offline checks do not send provider requests:
 
 ```bash
-python -m step_router router validate
-python -m step_router router start
-python -m step_router router status
-python -m step_router router stop
-
 python -m step_router verify --check-only
-# Live connectivity checks
-python -m step_router verify --direct-only --model both --stream
-python -m step_router verify --router-only --model both --stream
-
-# Offline
 python -m step_router cache --dry-run --context-tokens 8192
 python -m step_router cache --mock --context-tokens 8192
-# Live experiments
+```
+
+The following commands make live calls when configured and can consume Step Plan quota:
+
+```bash
+python -m step_router verify --direct-only --model both --stream
+python -m step_router verify --router-only --model both --stream
 python -m step_router cache --target direct --context-tokens 8192 --repeats 1 --stream
 python -m step_router cache --target router --context-tokens 8192 --repeats 1 --stream
+```
+
+After finishing client requests, stop and remove the container:
+
+```bash
+python -m step_router router stop
 ```
 
 Router lifecycle notes:
 
 - `start` and `validate` read `.env`; `status` and `stop` do not.
 - `validate` can use a validation-only key and does not require a real credential.
+- `validate` is optional and is not a prerequisite for `start`.
 - `start` requires `STEP_PLAN_API_KEY` and passes it to the container by environment-variable name.
 - CLI-started containers carry `step_router.owner=step-router`. `stop` verifies the container name, owner label, image, and full container ID before stopping or removing it.
 - Older containers without the owner label are not removed automatically. Inspect and migrate them manually only after confirming ownership.
 - A successful `start` means the container was created; service readiness is not checked.
-- `status` reports Docker container state, not HTTP service readiness. Wait until `127.0.0.1:8899` accepts connections before sending requests.
+- `status` reports Docker container state, not HTTP service readiness. Use `/v1/models` to check local HTTP readiness before sending requests.
 
 ## Credentials
 

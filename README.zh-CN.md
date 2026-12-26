@@ -4,7 +4,7 @@
 
 面向 Step 5 与 Step 3.7 Flash 的轻量、OpenAI 兼容路由，由 vLLM Semantic Router 驱动。
 
-Step Router 是一个独立的开源研究原型，面向 Coding Agent 流量。它提供 OpenAI 兼容的 Chat Completions 入口，并由上游 vLLM Semantic Router 在 Step 5 与 Step 3.7 Flash 之间选模。当前在线路径使用确定性的 Keyword、Conversation 和 Context 规则；Python 不参与实时请求的选模。
+Step Router 是一个独立的研究原型，面向 Coding Agent 流量。它提供 OpenAI 兼容的 Chat Completions 入口，并由上游 vLLM Semantic Router 在 Step 5 与 Step 3.7 Flash 之间选模。当前在线路径使用确定性的 Keyword、Conversation 和 Context 规则；Python 不参与实时请求的选模。
 
 本项目不是 StepFun 官方服务，与 StepFun 的托管产品没有隶属关系。
 
@@ -27,10 +27,16 @@ python -m pip install -r requirements.txt
 | 命令 | 额外依赖 |
 | --- | --- |
 | `python -m step_router demo` | 无；离线运行 |
-| `python -m step_router router validate` | `vllm-sr` 0.5.0 CLI |
 | `python -m step_router router start` | Docker 与 `STEP_PLAN_API_KEY` |
+| `python -m step_router router status` | Docker |
 
-`router validate` 会在 `PATH`、仓库本地虚拟环境或 `VLLM_SR_BIN` 指定的位置查找 `vllm-sr`。`router start` 直接使用官方 Docker 镜像，不要求宿主机安装 `vllm-sr` CLI。
+可选的离线配置校验与启动步骤分开：
+
+```bash
+python -m step_router router validate
+```
+
+`router validate` 需要宿主机安装 `vllm-sr` 0.5.0 CLI，可在 `PATH`、仓库本地虚拟环境或 `VLLM_SR_BIN` 指定的位置找到。它不是 `router start` 的前置条件；`router start` 直接使用官方 Docker 镜像，不要求该 CLI。
 
 在 Bash 中配置 Step Plan API Key：
 
@@ -46,16 +52,24 @@ powershell -ExecutionPolicy Bypass -File scripts/init_credentials.ps1
 
 进程环境变量优先于 `.env`。不要提交 API Key 或真实请求日志。
 
-在仓库根目录的 Bash 或 PowerShell 中校验、启动、查看和停止：
+在仓库根目录的 Bash 或 PowerShell 中启动并查看路由器：
 
 ```bash
-python -m step_router router validate
 python -m step_router router start
 python -m step_router router status
-python -m step_router router stop
 ```
 
-`start` 成功只表示容器已创建，不代表服务已经就绪。`status` 只报告容器状态；发送客户端请求前请等待服务可以接受连接。
+`start` 成功只表示容器已创建，不代表服务已经就绪。`status` 只报告容器状态。检查本地 HTTP 就绪状态：
+
+```bash
+curl -fsS http://127.0.0.1:8899/v1/models
+```
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8899/v1/models
+```
+
+返回的模型列表应包含 `step-router`。如果容器刚启动，请稍等后重试。该检查只证明本地 HTTP 服务和入口已可访问，不能证明上游 API Key 有效或真实模型请求会成功。
 
 ## 客户端接入
 ```text
@@ -65,15 +79,21 @@ Model: step-router
 
 使用 `step-router` 自动路由，使用 `step-5-explicit` 固定 Step 5，或使用 `step-3.7-flash-explicit` 固定 Flash。历史静态别名见[原生路由说明](docs/native-routing.md)。
 
+自动入口 `step-router` 支持 `reasoning_effort` 取值 `low`、`medium` 和 `high`。`xhigh` 或 `max` 请使用 `step-5-explicit`；路由器会原样透传，不会自动截断。
+
+以下请求会调用配置的 Step Plan 后端，并消耗真实 Step Plan 额度。
+
 ```bash
 curl http://127.0.0.1:8899/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"step-router","messages":[{"role":"user","content":"Translate this sentence into English: 今天天气很好。"}],"stream":false}'
 ```
 
-该示例会调用配置的 Step Plan 后端，并消耗真实 Step Plan 额度。
+完成客户端请求后，停止并删除容器：
 
-自动入口 `step-router` 支持 `reasoning_effort` 取值 `low`、`medium` 和 `high`。`xhigh` 或 `max` 请使用 `step-5-explicit`；路由器会原样透传，不会自动截断。
+```bash
+python -m step_router router stop
+```
 
 ## 路由行为
 | 请求特征 | 选中模型 |
