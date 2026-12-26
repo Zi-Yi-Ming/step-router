@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,17 @@ from .settings import DEFAULT_STEP_PLAN_BASE_URL, native_model_id, resolve_api_k
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "ghcr.io/vllm-project/semantic-router/vllm-sr:v0.5.0"
 CONTAINER = "step-router"
+OWNER_LABEL = "step_router.owner"
+OWNER_VALUE = "step-router"
 PLACEHOLDERS = ("__STEP_PLAN_BASE_URL__", "__STEP5_MODEL_ID__", "__STEP37_FLASH_MODEL_ID__", "__STEP_PLAN_PROTOCOL__")
+VALIDATION_DOCKER_ENV = (
+    "STEP_PLAN_BASE_URL",
+    "STEP5_MODEL_ID",
+    "STEP37_FLASH_MODEL_ID",
+    "STEP_PLAN_API_KEY",
+    "STEP_PLAN_PROTOCOL",
+    "PYTHONIOENCODING",
+)
 
 
 def _construct_unique_mapping(loader, node, deep: bool = False) -> dict:
@@ -188,7 +199,132 @@ def build_docker_command(
 
 
 def _docker(args: list[str], env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+    process_env = dict(os.environ)
+    if env is not None:
+        process_env.update(env)
+    return subprocess.run(
+        args, capture_output=True, text=True, encoding="utf-8", errors="replace", env=process_env,
+    )
+
+
+class _DockerError(RuntimeError):
+    def __init__(self, kind: str, message: str, returncode: int = 1):
+        super().__init__(message)
+        self.kind = kind
+        self.returncode = returncode
+
+
+def _run_docker(args: list[str], env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess:
+    try:
+        return _docker(args) if env is None else _docker(args, env=env)
+    except FileNotFoundError as exc:
+        if args[0] == "docker":
+            message = "Docker CLI not found; install Docker and ensure docker is on PATH"
+        else:
+            message = f"executable not found: {args[0]}"
+        raise _DockerError("cli", message) from exc
+    except PermissionError as exc:
+        raise _DockerError("permission", f"Docker permission denied while executing {args[0]}") from exc
+
+
+def _docker_failure_kind(result: subprocess.CompletedProcess) -> str:
+    text = f"{result.stderr}\n{result.stdout}".lower()
+    if "no such object" in text or "no such container" in text:
+        return "missing"
+    if any(token in text for token in (
+        "permission denied", "operation not permitted", "access denied", "access violation",
+        "unauthorized", "forbidden",
+    )):
+        return "permission"
+    if any(token in text for token in (
+        "cannot connect to the docker daemon", "cannot connect to docker",
+        "is the docker daemon running", "docker daemon is not running",
+        "docker desktop is not running", "error during connect",
+        "failed to connect to the docker api", "if the daemon is running",
+    )):
+        return "daemon"
+    return "unknown"
+
+
+def _docker_error(
+    result: subprocess.CompletedProcess,
+    action: str,
+    container_name: str | None = None,
+) -> _DockerError:
+    kind = _docker_failure_kind(result)
+    detail = result.stderr.strip() or result.stdout.strip()
+    if kind == "missing" and container_name is not None:
+        message = f"container {container_name} does not exist"
+    elif kind == "permission":
+        message = f"Docker permission denied while attempting to {action}"
+    elif kind == "daemon":
+        message = f"Docker daemon unavailable while attempting to {action}"
+    else:
+        message = f"Docker {action} failed"
+    if detail:
+        message += f": {detail}"
+    return _DockerError(kind, message, result.returncode or 1)
+
+
+def _parse_inspection(result: subprocess.CompletedProcess, container_name: str) -> dict:
+    try:
+        payload = json.loads(result.stdout)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise _DockerError("inspect", f"Docker inspect returned invalid JSON for {container_name}") from exc
+    if not isinstance(payload, list) or len(payload) != 1 or not isinstance(payload[0], dict):
+        raise _DockerError("inspect", f"Docker inspect returned an unexpected result for {container_name}")
+    return payload[0]
+
+
+def _inspect_container(container_name: str) -> dict:
+    result = _run_docker(["docker", "inspect", container_name])
+    if result.returncode != 0:
+        raise _docker_error(result, f"inspect container {container_name}", container_name)
+    return _parse_inspection(result, container_name)
+
+
+def _validated_container_id(
+    inspection: dict,
+    container_name: str,
+    label: str,
+    value: str,
+) -> str:
+    actual_name = inspection.get("Name")
+    if actual_name not in {container_name, "/" + container_name}:
+        raise _DockerError(
+            "name",
+            f"refusing to manage {container_name}: inspected container name {actual_name!r} does not match",
+        )
+    config = inspection.get("Config")
+    labels = config.get("Labels") if isinstance(config, dict) else None
+    if not isinstance(labels, dict) or label not in labels:
+        raise _DockerError(
+            "owner",
+            f"container {container_name} has no owner label {label!r}; refusing to modify it. "
+            f"Run `docker inspect {container_name}` and migrate it manually only after confirming ownership.",
+        )
+    if labels[label] != value:
+        raise _DockerError(
+            "owner",
+            f"container {container_name} owner label {label!r} does not match {value!r}; refusing to modify it",
+        )
+    image = config.get("Image") if isinstance(config, dict) else None
+    if image != IMAGE:
+        raise _DockerError(
+            "image",
+            f"container {container_name} image {image!r} does not match expected image {IMAGE!r}; refusing to modify it",
+        )
+    container_id = inspection.get("Id")
+    if not isinstance(container_id, str) or not re.fullmatch(r"[0-9a-f]{64}", container_id):
+        raise _DockerError("inspect", f"Docker inspect did not return a full container ID for {container_name}")
+    return container_id
+
+
+def _stop_and_remove_container(container_id: str, container_name: str) -> None:
+    for action in ("stop", "rm"):
+        result = _run_docker(["docker", action, container_id])
+        if result.returncode != 0:
+            raise _docker_error(result, f"{action} container {container_name}", container_name)
 
 
 def start_router(
@@ -199,54 +335,85 @@ def start_router(
     host_port: int = 8899,
     labels: Mapping[str, str] | None = None,
 ) -> int:
-    if not resolve_api_key(env):
+    api_key = resolve_api_key(env)
+    if not api_key:
         print("STEP_PLAN_API_KEY is missing; run scripts/init_credentials.ps1 or set it in .env", file=sys.stderr)
         return 2
-    if _docker(["docker", "inspect", container_name]).returncode == 0:
+    try:
+        inspected = _run_docker(["docker", "inspect", container_name])
+    except _DockerError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.returncode
+    if inspected.returncode == 0:
+        try:
+            _parse_inspection(inspected, container_name)
+        except _DockerError as exc:
+            print(str(exc), file=sys.stderr)
+            return exc.returncode
         print(f"container {container_name} already exists; stop/remove it before starting", file=sys.stderr)
         return 1
+    if _docker_failure_kind(inspected) != "missing":
+        error = _docker_error(inspected, f"inspect container {container_name}", container_name)
+        print(str(error), file=sys.stderr)
+        return error.returncode
     config_dir = config_dir or ROOT / "config"
     config_path = render_config(template_path or ROOT / "config" / "router.yaml", config_dir / "router.runtime.yaml", env)
-    runtime_env = dict(env)
-    runtime_env["STEP_PLAN_API_KEY"] = resolve_api_key(env)
-    result = _docker(build_docker_command(config_path, container_name, host_port=host_port, labels=labels), env=runtime_env)
+    try:
+        result = _run_docker(
+            build_docker_command(config_path, container_name, host_port=host_port, labels=labels),
+            env={"STEP_PLAN_API_KEY": api_key},
+        )
+    except _DockerError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.returncode
     if result.returncode != 0:
-        print(result.stderr.strip(), file=sys.stderr)
-        return result.returncode
+        error = _docker_error(result, f"start container {container_name}", container_name)
+        print(str(error), file=sys.stderr)
+        return error.returncode
     print(result.stdout.strip())
+    print("Container started; service readiness was not checked.")
     return 0
 
 
 def cleanup_owned_container(container_name: str, label: str, value: str) -> bool:
-    inspect = _docker(["docker", "inspect", container_name, "--format", '{{index .Config.Labels "' + label + '"}}'])
-    if inspect.returncode != 0 or inspect.stdout.strip() != value:
+    try:
+        inspection = _inspect_container(container_name)
+        container_id = _validated_container_id(inspection, container_name, label, value)
+        _stop_and_remove_container(container_id, container_name)
+    except _DockerError as exc:
+        if exc.kind == "owner":
+            print(str(exc), file=sys.stderr)
         return False
-    stopped = _docker(["docker", "stop", container_name])
-    if stopped.returncode != 0:
-        return False
-    removed = _docker(["docker", "rm", container_name])
-    return removed.returncode == 0
+    return True
 
 
 def stop_router(container_name: str = CONTAINER) -> int:
-    stop = _docker(["docker", "stop", container_name])
-    if stop.returncode != 0:
-        print(stop.stderr.strip(), file=sys.stderr)
-        return stop.returncode
-    remove = _docker(["docker", "rm", container_name])
-    if remove.returncode != 0:
-        print(remove.stderr.strip(), file=sys.stderr)
-        return remove.returncode
+    try:
+        inspection = _inspect_container(container_name)
+        container_id = _validated_container_id(inspection, container_name, OWNER_LABEL, OWNER_VALUE)
+        _stop_and_remove_container(container_id, container_name)
+    except _DockerError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.returncode
     print(f"stopped {container_name}")
     return 0
 
 
 def status_router(container_name: str = CONTAINER) -> int:
-    result = _docker(["docker", "inspect", container_name, "--format", "{{.State.Status}} {{.Config.Image}} {{.Image}}"])
-    if result.returncode != 0:
-        print("not running")
-        return 1
-    print(result.stdout.strip())
+    try:
+        inspection = _inspect_container(container_name)
+        _validated_container_id(inspection, container_name, OWNER_LABEL, OWNER_VALUE)
+    except _DockerError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.returncode
+    state = inspection.get("State")
+    status = state.get("Status") if isinstance(state, dict) else None
+    if status == "running":
+        print(f"running: {container_name}")
+    elif isinstance(status, str) and status:
+        print(f"{status} (not running): {container_name}")
+    else:
+        print(f"unknown state (not running): {container_name}")
     return 0
 
 
@@ -276,7 +443,11 @@ def validate_config(env: Mapping[str, str], template_path: Path | None = None) -
     validation_env.setdefault("PYTHONIOENCODING", "utf-8")
     with tempfile.TemporaryDirectory() as tmp:
         rendered = render_config(template_path or ROOT / "config" / "router.yaml", Path(tmp) / "router.runtime.yaml", validation_env)
-        result = _docker([cli, "config", "validate", "--config", str(rendered), "--offline"], env=validation_env)
+        docker_env = {name: validation_env[name] for name in VALIDATION_DOCKER_ENV if name in validation_env}
+        try:
+            result = _run_docker([cli, "config", "validate", "--config", str(rendered), "--offline"], env=docker_env)
+        except _DockerError as exc:
+            return {"valid": False, "error": str(exc)}
     secret = validation_env.get("STEP_PLAN_API_KEY", "")
     return {
         "valid": result.returncode == 0,
@@ -291,13 +462,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("action", choices=["start", "stop", "status", "validate"])
     parser.add_argument("--container-name", default=CONTAINER)
     args = parser.parse_args(argv)
-    env = load_project_env(ROOT)
-    if args.action == "start":
-        return start_router(env, args.container_name)
     if args.action == "stop":
         return stop_router(args.container_name)
     if args.action == "status":
         return status_router(args.container_name)
+    env = load_project_env(ROOT)
+    if args.action == "start":
+        return start_router(env, args.container_name, labels={OWNER_LABEL: OWNER_VALUE})
     result = validate_config(env)
     print(json.dumps(result, ensure_ascii=True, indent=2))
     return 0 if result["valid"] else 2
