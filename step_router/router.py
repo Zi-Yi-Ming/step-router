@@ -20,7 +20,24 @@ IMAGE = "ghcr.io/vllm-project/semantic-router/vllm-sr:v0.5.0"
 CONTAINER = "step-router"
 OWNER_LABEL = "step_router.owner"
 OWNER_VALUE = "step-router"
-PLACEHOLDERS = ("__STEP_PLAN_BASE_URL__", "__STEP5_MODEL_ID__", "__STEP37_FLASH_MODEL_ID__", "__STEP_PLAN_PROTOCOL__")
+PLACEHOLDERS = (
+    "__STEP_PLAN_BASE_URL__", "__STEP5_MODEL_ID__", "__STEP37_FLASH_MODEL_ID__", "__STEP_PLAN_PROTOCOL__",
+    "__ROUTER_API_FORMAT__", "__ROUTER_BACKEND_PROVIDER__", "__ROUTER_LISTENER_APIS__", "__ROUTER_AUTH_EXTRA__",
+)
+PROFILES = {
+    "openai": {
+        "api_format": "openai",
+        "provider": "openai-compatible",
+        "listener_apis": "",
+        "auth_extra": "",
+    },
+    "messages": {
+        "api_format": "messages",
+        "provider": "anthropic-compatible",
+        "listener_apis": "apis:\n      messages: {}",
+        "auth_extra": 'header: x-api-key\n            prefix: ""',
+    },
+}
 VALIDATION_DOCKER_ENV = (
     "STEP_PLAN_BASE_URL",
     "STEP5_MODEL_ID",
@@ -75,7 +92,20 @@ def _provider_models(config: dict) -> list[dict]:
     return models
 
 
-def render_config(template_path: Path, output_path: Path, env: Mapping[str, str]) -> Path:
+def resolve_profile(profile: str) -> dict:
+    try:
+        return PROFILES[profile]
+    except KeyError as exc:
+        raise ValueError(f"unknown router profile {profile!r}; choose openai or messages") from exc
+
+
+def render_config(
+    template_path: Path,
+    output_path: Path,
+    env: Mapping[str, str],
+    profile: str = "openai",
+) -> Path:
+    selected = resolve_profile(profile)
     base_url = step_plan_base_url(env)
     protocol = env.get("STEP_PLAN_PROTOCOL", urlsplit(base_url).scheme).strip() or urlsplit(base_url).scheme
     if protocol != urlsplit(base_url).scheme:
@@ -86,6 +116,10 @@ def render_config(template_path: Path, output_path: Path, env: Mapping[str, str]
         "__STEP5_MODEL_ID__": native_model_id(env, "step5"),
         "__STEP37_FLASH_MODEL_ID__": native_model_id(env, "step37-flash"),
         "__STEP_PLAN_PROTOCOL__": protocol,
+        "__ROUTER_API_FORMAT__": selected["api_format"],
+        "__ROUTER_BACKEND_PROVIDER__": selected["provider"],
+        "__ROUTER_LISTENER_APIS__": selected["listener_apis"],
+        "__ROUTER_AUTH_EXTRA__": selected["auth_extra"],
     }
     for placeholder, value in replacements.items():
         text = text.replace(placeholder, value)
@@ -334,7 +368,9 @@ def start_router(
     template_path: Path | None = None,
     host_port: int = 8899,
     labels: Mapping[str, str] | None = None,
+    profile: str = "openai",
 ) -> int:
+    resolve_profile(profile)
     api_key = resolve_api_key(env)
     if not api_key:
         print("STEP_PLAN_API_KEY is missing; run scripts/init_credentials.ps1 or set it in .env", file=sys.stderr)
@@ -357,7 +393,9 @@ def start_router(
         print(str(error), file=sys.stderr)
         return error.returncode
     config_dir = config_dir or ROOT / "config"
-    config_path = render_config(template_path or ROOT / "config" / "router.yaml", config_dir / "router.runtime.yaml", env)
+    config_path = render_config(
+        template_path or ROOT / "config" / "router.yaml", config_dir / "router.runtime.yaml", env, profile=profile,
+    )
     try:
         result = _run_docker(
             build_docker_command(config_path, container_name, host_port=host_port, labels=labels),
@@ -430,7 +468,10 @@ def find_cli(env: Mapping[str, str]) -> str | None:
     return next((str(path) for path in candidates if path.exists()), None)
 
 
-def validate_config(env: Mapping[str, str], template_path: Path | None = None) -> dict:
+def validate_config(
+    env: Mapping[str, str], template_path: Path | None = None, profile: str = "openai",
+) -> dict:
+    resolve_profile(profile)
     cli = find_cli(env)
     if not cli:
         return {"valid": False, "error": "vllm-sr CLI not found; set VLLM_SR_BIN"}
@@ -442,7 +483,10 @@ def validate_config(env: Mapping[str, str], template_path: Path | None = None) -
     validation_env.setdefault("STEP_PLAN_PROTOCOL", "https")
     validation_env.setdefault("PYTHONIOENCODING", "utf-8")
     with tempfile.TemporaryDirectory() as tmp:
-        rendered = render_config(template_path or ROOT / "config" / "router.yaml", Path(tmp) / "router.runtime.yaml", validation_env)
+        rendered = render_config(
+            template_path or ROOT / "config" / "router.yaml", Path(tmp) / "router.runtime.yaml",
+            validation_env, profile=profile,
+        )
         docker_env = {name: validation_env[name] for name in VALIDATION_DOCKER_ENV if name in validation_env}
         try:
             result = _run_docker([cli, "config", "validate", "--config", str(rendered), "--offline"], env=docker_env)
@@ -461,6 +505,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Manage the Step Router v0.5.0 container")
     parser.add_argument("action", choices=["start", "stop", "status", "validate"])
     parser.add_argument("--container-name", default=CONTAINER)
+    parser.add_argument("--profile", choices=sorted(PROFILES), default="openai")
     args = parser.parse_args(argv)
     if args.action == "stop":
         return stop_router(args.container_name)
@@ -468,8 +513,8 @@ def main(argv: list[str] | None = None) -> int:
         return status_router(args.container_name)
     env = load_project_env(ROOT)
     if args.action == "start":
-        return start_router(env, args.container_name, labels={OWNER_LABEL: OWNER_VALUE})
-    result = validate_config(env)
+        return start_router(env, args.container_name, labels={OWNER_LABEL: OWNER_VALUE}, profile=args.profile)
+    result = validate_config(env, profile=args.profile)
     print(json.dumps(result, ensure_ascii=True, indent=2))
     return 0 if result["valid"] else 2
 

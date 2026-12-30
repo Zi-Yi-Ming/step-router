@@ -194,5 +194,82 @@ class NativeRoutingConfigTests(unittest.TestCase):
             validate_rendered_backends(output, "https://api.stepfun.com/step_plan/v1")
 
 
+class RouterProfileTests(unittest.TestCase):
+    def render(self, profile: str | None = None) -> dict:
+        import yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "router.runtime.yaml"
+            options = {} if profile is None else {"profile": profile}
+            render_config(ROOT / "config" / "router.yaml", output, MOCK_ENV, **options)
+            return yaml.safe_load(output.read_text(encoding="utf-8"))
+
+    def test_default_profile_matches_explicit_openai(self):
+        self.assertEqual(self.render(), self.render("openai"))
+
+    def test_messages_renders_native_protocol_and_auth_for_both_models(self):
+        config = self.render("messages")
+        for model in config["providers"]["models"]:
+            self.assertEqual(model["api_format"], "messages")
+            self.assertEqual(model["capabilities"], ["chat"])
+            backend = model["backend_refs"][0]
+            self.assertEqual(backend["provider"], "anthropic-compatible")
+            self.assertEqual(backend["endpoint"], MOCK_ENV["STEP_PLAN_BASE_URL"])
+            self.assertEqual(backend["protocol"], "http")
+            self.assertEqual(backend["auth"], {
+                "header": "x-api-key", "prefix": "", "api_key_env": "STEP_PLAN_API_KEY",
+            })
+
+    def test_messages_enables_only_messages_listener_api(self):
+        listener = self.render("messages")["listeners"][0]
+        self.assertEqual(listener["address"], "127.0.0.1")
+        self.assertEqual(listener["port"], 8899)
+        self.assertEqual(listener["apis"], {"messages": {}})
+        self.assertNotIn("apis", self.render("openai")["listeners"][0])
+
+    def test_profiles_share_entrypoints_recipes_and_model_selection(self):
+        openai = self.render("openai")
+        messages = self.render("messages")
+        self.assertEqual(messages["entrypoints"], openai["entrypoints"])
+        self.assertEqual(messages["recipes"], openai["recipes"])
+        self.assertEqual(messages["providers"]["defaults"], openai["providers"]["defaults"])
+        aliases = {
+            name for entrypoint in messages["entrypoints"] for name in entrypoint["model_names"]
+        }
+        self.assertTrue({
+            "step-router", "step-5-explicit", "step-3.7-flash-explicit",
+            "step-router-v2", "vllm-sr/auto", "stepthesis/step5", "stepthesis/step37-flash",
+        }.issubset(aliases))
+
+    def test_messages_keeps_endpoint_and_identity_validation(self):
+        cases = [
+            ({**MOCK_ENV, "STEP_PLAN_BASE_URL": "https://api.stepfun.com/v1"}, "Step Plan requires"),
+            ({**MOCK_ENV, "STEP5_MODEL_ID": "same", "STEP37_FLASH_MODEL_ID": "same"}, "distinct provider_model_id"),
+            ({**MOCK_ENV, "STEP5_MODEL_ID": "step-router"}, "must not match entrypoint"),
+        ]
+        for env, message in cases:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "router.runtime.yaml"
+                with self.assertRaisesRegex(ValueError, message):
+                    render_config(ROOT / "config" / "router.yaml", output, env, profile="messages")
+                self.assertFalse(output.exists())
+
+    def test_messages_does_not_embed_credential_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "router.runtime.yaml"
+            render_config(
+                ROOT / "config" / "router.yaml", output,
+                {**MOCK_ENV, "STEP_PLAN_API_KEY": "validation-only"}, profile="messages",
+            )
+            text = output.read_text(encoding="utf-8")
+        self.assertNotIn("validation-only", text)
+        self.assertEqual(text.count("api_key_env: STEP_PLAN_API_KEY"), 2)
+
+    def test_unknown_profile_is_rejected_before_rendering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "profile"):
+                render_config(ROOT / "config" / "router.yaml", Path(tmp) / "runtime.yaml", MOCK_ENV, profile="invalid")
+
+
 if __name__ == "__main__":
     unittest.main()

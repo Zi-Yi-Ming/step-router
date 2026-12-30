@@ -183,6 +183,26 @@ class RouterTests(unittest.TestCase):
 
 
 class DockerLifecycleSafetyTests(unittest.TestCase):
+    def test_start_and_validate_forward_the_same_profile(self):
+        for action in ("start", "validate"):
+            for profile in ("openai", "messages"):
+                with self.subTest(action=action, profile=profile), patch(
+                    "step_router.router.load_project_env", return_value=MOCK_ENV,
+                ), patch(
+                    "step_router.router.start_router", return_value=0,
+                ) as start, patch("step_router.router.validate_config", return_value={"valid": True}) as validate, redirect_stdout(io.StringIO()):
+                    self.assertEqual(router.main([action, "--profile", profile]), 0)
+                    called = start if action == "start" else validate
+                    self.assertEqual(called.call_args.kwargs["profile"], profile)
+
+    def test_invalid_profile_is_rejected_by_argparse(self):
+        for action in ("start", "validate"):
+            with self.subTest(action=action), redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as raised:
+                    router.main([action, "--profile", "invalid"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("invalid choice", stderr.getvalue())
+
     def test_cli_start_passes_project_owner_label(self):
         with patch("step_router.router.load_project_env", return_value=MOCK_ENV), patch(
             "step_router.router.start_router", return_value=0,
@@ -594,11 +614,12 @@ class BackendYamlValidationTests(unittest.TestCase):
         template_text = Path("config/router.yaml").read_text(encoding="utf-8")
         backend_ref = (
             '        - name: step-plan-step37-flash\n'
-            '          provider: openai-compatible\n'
+            '          provider: __ROUTER_BACKEND_PROVIDER__\n'
             '          endpoint: "__STEP_PLAN_BASE_URL__"\n'
             '          protocol: "__STEP_PLAN_PROTOCOL__"\n'
             '          weight: 100\n'
             '          auth:\n'
+            '            __ROUTER_AUTH_EXTRA__\n'
             '            api_key_env: STEP_PLAN_API_KEY\n'
         )
         first, remaining = template_text.split(backend_ref, 1)

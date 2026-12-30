@@ -29,8 +29,26 @@ def _messages(body: dict[str, Any]) -> list[dict[str, Any]]:
     return [message for message in body.get("messages", []) if isinstance(message, dict)]
 
 
+def _content_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
+    content = message.get("content")
+    return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+
+def _message_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    return " ".join(
+        str(block.get("text", "")) for block in _content_blocks(message) if block.get("type") == "text"
+    )
+
+
 def _has_tool_result(body: dict[str, Any]) -> bool:
-    return any(message.get("role") == "tool" for message in _messages(body))
+    return any(
+        message.get("role") == "tool"
+        or any(block.get("type") == "tool_result" for block in _content_blocks(message))
+        for message in _messages(body)
+    )
 
 
 def _wants_tool_call(body: dict[str, Any]) -> bool:
@@ -40,6 +58,8 @@ def _wants_tool_call(body: dict[str, Any]) -> bool:
 def _tool_name(body: dict[str, Any]) -> str:
     tools = body.get("tools") or []
     if tools and isinstance(tools[0], dict):
+        if tools[0].get("name"):
+            return str(tools[0]["name"])
         function = tools[0].get("function") or {}
         if isinstance(function, dict) and function.get("name"):
             return str(function["name"])
@@ -47,7 +67,7 @@ def _tool_name(body: dict[str, Any]) -> str:
 
 
 def _wants_stream_error(body: dict[str, Any]) -> bool:
-    return any("[MOCK_ERROR]" in str(message.get("content", "")) for message in _messages(body))
+    return any("[MOCK_ERROR]" in _message_text(message) for message in _messages(body))
 
 
 def _includes_usage(body: dict[str, Any]) -> bool:
@@ -127,6 +147,57 @@ def build_mock_stream_chunks(body: dict[str, Any]) -> list[dict[str, Any]]:
     return chunks
 
 
+def build_messages_response(body: dict[str, Any]) -> dict[str, Any]:
+    if _wants_tool_call(body):
+        content = [{
+            "type": "tool_use", "id": "call_mock_1",
+            "name": _tool_name(body), "input": {"term": "mock"},
+        }]
+        stop_reason = "tool_use"
+    else:
+        text = "mock tool result received" if _has_tool_result(body) else "def merge_sorted_lists(a, b):\n    return sorted(a + b)"
+        content = [{"type": "text", "text": text}]
+        stop_reason = "end_turn"
+    return {
+        "id": "msg-step-router-mock",
+        "type": "message",
+        "role": "assistant",
+        "model": body.get("model") or "mock-model",
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 20, "output_tokens": 8},
+    }
+
+
+def build_messages_stream_chunks(body: dict[str, Any]) -> list[dict[str, Any]]:
+    response = build_messages_response(body)
+    events = [{
+        "type": "message_start",
+        "message": {**response, "content": [], "stop_reason": None, "usage": {"input_tokens": 20, "output_tokens": 0}},
+    }]
+    for index, block in enumerate(response["content"]):
+        start_block = {**block}
+        if block["type"] == "text":
+            start_block["text"] = ""
+        elif block["type"] == "tool_use":
+            start_block["input"] = {}
+        events.append({"type": "content_block_start", "index": index, "content_block": start_block})
+        if block["type"] == "text":
+            delta = {"type": "text_delta", "text": block["text"]}
+        else:
+            delta = {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
+        events.append({"type": "content_block_delta", "index": index, "delta": delta})
+        events.append({"type": "content_block_stop", "index": index})
+    events.append({
+        "type": "message_delta",
+        "delta": {"stop_reason": response["stop_reason"], "stop_sequence": None},
+        "usage": {"output_tokens": 8},
+    })
+    events.append({"type": "message_stop"})
+    return events
+
+
 class MockStepPlanHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
@@ -137,6 +208,9 @@ class MockStepPlanHandler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
+        if self.path not in {"/step_plan/v1/chat/completions", "/step_plan/v1/messages"}:
+            self.send_error(404)
+            return
         length = int(self.headers.get("Content-Length", "0"))
         try:
             body = json.loads(self.rfile.read(length))
@@ -149,6 +223,9 @@ class MockStepPlanHandler(BaseHTTPRequestHandler):
             "model": body.get("model"),
             "authorization_present": bool(self.headers.get("Authorization")),
             "authorization_sha256": authorization_fingerprint(self.headers.get("Authorization", "")),
+            "x_api_key_present": bool(self.headers.get("x-api-key")),
+            "x_api_key_sha256": authorization_fingerprint(self.headers.get("x-api-key", "")),
+            "session_affinity": self.headers.get("x-session-affinity"),
             "reasoning_effort": body.get("reasoning_effort"),
             "tools": body.get("tools"),
             "tool_choice": body.get("tool_choice"),
@@ -161,11 +238,16 @@ class MockStepPlanHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            for chunk in build_mock_stream_chunks(body):
-                self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode())
+            chunks = build_messages_stream_chunks(body) if self.path.endswith("/messages") else build_mock_stream_chunks(body)
+            for chunk in chunks:
+                if self.path.endswith("/messages"):
+                    self.wfile.write(("event: " + chunk["type"] + "\ndata: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode())
+                else:
+                    self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode())
                 self.wfile.flush()
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
+            if not self.path.endswith("/messages"):
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
             return
         if _wants_stream_error(body):
             self.send_response(500)
@@ -173,7 +255,7 @@ class MockStepPlanHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps({"error": {"message": "mock request error"}}).encode())
             return
-        response = build_mock_response(body)
+        response = build_messages_response(body) if self.path.endswith("/messages") else build_mock_response(body)
         encoded = json.dumps(response, ensure_ascii=False).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
