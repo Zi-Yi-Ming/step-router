@@ -13,6 +13,7 @@ This project is not an official StepFun service and is not affiliated with StepF
 - Opt-in native Anthropic Messages endpoint for Step Code at `/v1/messages`.
 - Automatic rule-based routing through vLLM Semantic Router v0.5.0.
 - Explicit Step 5 and Step 3.7 Flash entrypoints, plus offline research tooling.
+- `sr` launcher: run the native Step Code CLI through Step Router from any project directory with isolated configuration, automatic Router startup, and session restore.
 
 ## Quick Start
 Use Python 3.12. For router startup, use a running Docker Desktop or Docker Engine daemon.
@@ -96,6 +97,41 @@ Use `step-router` for automatic routing, `step-5-explicit` to pin Step 5, or `st
 
 The Messages profile retains the same entrypoints, recipes, native signals, priorities, conservative tool-loop upgrade, and explicit aliases as OpenAI. It does not add Decision Model routing, cache-aware switching, Hold policies, or a Python inference proxy. OpenAI and Messages clients cannot use different native backend profiles on the same running instance.
 
+## Step Code launcher (`sr`)
+
+`sr` starts the native Step Code CLI through the Messages-profile Router from any project directory. It needs Python 3.12, the Step Code CLI (`step`), a running Docker daemon with the official Router image already present, and a Step Plan API key.
+
+One-time setup (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/init_sr_credentials.ps1
+powershell -ExecutionPolicy Bypass -File scripts/install_sr.ps1
+# add the printed directory to PATH yourself, then open a new terminal
+```
+
+`init_sr_credentials.ps1` accepts an optional `-ProductHome <dir>` (otherwise `STEP_ROUTER_HOME`, then `%LOCALAPPDATA%\StepRouter`), writes `.env` atomically, preserves unrelated lines and line endings, and works in Windows PowerShell 5.1 and PowerShell 7. `install_sr.ps1` refuses to overwrite an unrelated `sr` command or unowned files and never edits PATH or the profile.
+
+Daily use from any project directory:
+
+```text
+sr                       # new session, automatic routing (default)
+sr --model auto          # explicit automatic routing
+sr --model step5         # fixed Step 5
+sr --model flash         # fixed Step 3.7 Flash
+sr -c                    # resume the most recent Step Router session here
+sr -r                    # native Step Code session selector
+sr --session <id>        # resume a specific Step Router session (id or unique prefix)
+sr -c --model step5      # resume and switch model
+sr doctor                # read-only diagnostics, no model requests
+sr stop                  # stop the Router container owned by sr
+```
+
+`-c` and `--session <id>` restore the saved router model (auto stays auto; fixed Step 5/Flash choices persist, including explicit switches made while restoring, such as `sr -c --model flash`). `--session` accepts a session id or unique prefix from the current project, never a file path. `-r` opens the native selector, restores history, and uses automatic routing unless `--model` is given.
+
+The original `step` command keeps its own account, configuration, models, and history. `sr` uses an isolated namespace under `%LOCALAPPDATA%\StepRouter` (override with `STEP_ROUTER_HOME`): its own Step Code provider `step-router-local`, its own `auth.json`, and native per-project session directories (`p-<hash>`, so paths like `foo-bar` and `foo\bar` cannot collide). Every CLI child process (launch, `doctor` version probe, model discovery) is built by one isolated environment that drops inherited `STEP_*`/`STEPCODE_*` variables; `sr` never reads or copies `~/.stepcode/auth.json`, never writes to `~/.stepcode`, and never reads the current project's `.env` as a Router credential. User-level MCP servers, Skills, extensions, and historical sessions from the original Step Code are not inherited. `sr` disables the native multi-agent workflow capability (`STEP_DISABLE_WORKFLOW=1`) because its trailing system reminder would hide the user prompt from the Router's keyword signal; `step` is unaffected.
+
+The Router container (`step-router-messages`) is shared between terminals and projects, starts automatically when needed, is never pulled automatically, and stays running after a session exits. Each start carries a random attempt label and is cleaned up only by full container ID plus that label; `sr stop` only removes a container whose name, labels, image, full ID, and explicit `127.0.0.1` port mapping match. See [Step Code launcher](docs/step-code.md) for configuration layout, lifecycle, cleanup levels, and compatibility details.
+
 ## Client Configuration
 ```text
 Base URL: http://127.0.0.1:8899/v1
@@ -142,6 +178,7 @@ The repository also includes offline cache experiments and synthetic semantic-ro
 Kai, Vela, and Pico are experimental candidates, not the default online routing policy. Historical Native E2E latency data is marked `unverified` where applicable. The repository does not claim confirmed real-API cost savings, improved Coding Agent success rates, or confirmed cache benefits.
 
 ## Documentation
+- [Step Code launcher (`sr`)](docs/step-code.md).
 - [Runtime setup and credentials](docs/runtime.md).
 - [Native routing rules, headers, and examples](docs/native-routing.md).
 - [Contribution guide](CONTRIBUTING.md).
@@ -153,9 +190,19 @@ Both `openai` and `messages` profiles pass integration tests against the officia
 - OpenAI passes the existing 53 routing cases plus connectivity, tool-loop, and streaming regressions.
 - The A–G cache mock is a separate in-process check and does not traverse the Router or Mock HTTP server.
 
-Real Step Plan, real Step Code CLI, and resume stability have not been validated for this product version. Historical Phase 5D-1C results remain separate prior evidence.
+Step Code launcher (`sr`) verification levels:
+
+- Offline unit tests: 784 passed, 0 failures, 0 errors, 0 skips; separate B0 FakeProbe regression 43/43 passed.
+- Real Step Code CLI `0.1.3` + local Mock through the production launcher: 38 checks passed (21 CLI invocations, 17 mock requests) covering models, provider, automatic/override restore persistence, colliding project directories, `--session` validation, doctor isolation, tool loop, and no legacy credential migration.
+- Real Step Code CLI + official Router image + local Mock: passed 6 cases with 7 model POSTs, including real read-tool success, fixed Flash restore after the tool loop, auto restore, three-layer no-key Router reuse, configuration-mismatch rejection, and confirmed cleanup. The earlier no-key false positive is not used as evidence.
+
+Not verified for this version: interactive TTY sessions, real Step Plan upstream, and real daily coding tasks. Historical Phase 5D-1C results remain separate prior evidence.
 
 ## Limitations
 - Independent product; not an official StepFun service.
 - No cache-aware online routing or automatic reasoning-effort scheduling is implemented.
 - Synthetic evaluation labels do not measure real answer quality, task success, cost savings, or cache benefits.
+- `sr` disables Step Code's multi-agent workflow capability and does not inherit user-level MCP, Skills, extensions, or original sessions.
+- `sr -r` restores history but falls back to automatic routing unless `--model` is given, because the native selector picks the session after launch.
+- A project accessed through a different path spelling (for example a moved/renamed directory or a junction) starts with its own per-project session directory.
+- Real-Docker re-verification of the Messages profile and Router lifecycle is pending after the launcher fixes in this round.

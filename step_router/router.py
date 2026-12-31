@@ -104,9 +104,11 @@ def render_config(
     output_path: Path,
     env: Mapping[str, str],
     profile: str = "openai",
+    *,
+    allow_local_mock_without_key: bool = False,
 ) -> Path:
     selected = resolve_profile(profile)
-    base_url = step_plan_base_url(env)
+    base_url = step_plan_base_url(env, allow_local_mock_without_key=allow_local_mock_without_key)
     protocol = env.get("STEP_PLAN_PROTOCOL", urlsplit(base_url).scheme).strip() or urlsplit(base_url).scheme
     if protocol != urlsplit(base_url).scheme:
         raise ValueError("STEP_PLAN_PROTOCOL must match the endpoint scheme")
@@ -217,27 +219,37 @@ def build_docker_command(
     image: str = IMAGE,
     host_port: int = 8899,
     labels: Mapping[str, str] | None = None,
+    pull: str | None = None,
 ) -> list[str]:
-    command = [
-        "docker", "run", "-d", "--name", container_name,
+    command = ["docker", "run", "-d"]
+    if pull:
+        command.extend(["--pull", pull])
+    command.extend([
+        "--name", container_name,
         "--add-host=host.docker.internal:host-gateway",
         "-p", f"127.0.0.1:{host_port}:8899",
         "-e", "VLLM_SR_GATEWAY=standalone",
         "-e", "STEP_PLAN_API_KEY",
         "-v", f"{config_path.parent.resolve()}:/app/config",
-    ]
+    ])
     for name, value in (labels or {}).items():
         command.extend(["--label", f"{name}={value}"])
     command.extend([image, "/app/config/router.runtime.yaml"])
     return command
 
 
-def _docker(args: list[str], env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess:
-    process_env = dict(os.environ)
+def _docker(
+    args: list[str],
+    env: Mapping[str, str] | None = None,
+    base_env: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess:
+    process_env = dict(os.environ if base_env is None else base_env)
     if env is not None:
         process_env.update(env)
     return subprocess.run(
         args, capture_output=True, text=True, encoding="utf-8", errors="replace", env=process_env,
+        timeout=timeout,
     )
 
 
@@ -248,9 +260,14 @@ class _DockerError(RuntimeError):
         self.returncode = returncode
 
 
-def _run_docker(args: list[str], env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess:
+def _run_docker(
+    args: list[str],
+    env: Mapping[str, str] | None = None,
+    base_env: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess:
     try:
-        return _docker(args) if env is None else _docker(args, env=env)
+        return _docker(args, env=env, base_env=base_env, timeout=timeout)
     except FileNotFoundError as exc:
         if args[0] == "docker":
             message = "Docker CLI not found; install Docker and ensure docker is on PATH"
@@ -259,6 +276,8 @@ def _run_docker(args: list[str], env: Mapping[str, str] | None = None) -> subpro
         raise _DockerError("cli", message) from exc
     except PermissionError as exc:
         raise _DockerError("permission", f"Docker permission denied while executing {args[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise _DockerError("timeout", f"Docker command timed out while executing {args[0]}") from exc
 
 
 def _docker_failure_kind(result: subprocess.CompletedProcess) -> str:
@@ -354,9 +373,18 @@ def _validated_container_id(
     return container_id
 
 
-def _stop_and_remove_container(container_id: str, container_name: str) -> None:
+def _stop_and_remove_container(
+    container_id: str,
+    container_name: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    base_env: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+) -> None:
     for action in ("stop", "rm"):
-        result = _run_docker(["docker", action, container_id])
+        result = _run_docker(
+            ["docker", action, container_id], env=env, base_env=base_env, timeout=timeout,
+        )
         if result.returncode != 0:
             raise _docker_error(result, f"{action} container {container_name}", container_name)
 

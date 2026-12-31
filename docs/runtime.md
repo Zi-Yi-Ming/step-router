@@ -89,6 +89,8 @@ Model: step-router (or step-5-explicit / step-3.7-flash-explicit)
 
 No Step Code global configuration is read or modified. A running instance serves one profile; stop it before switching. The profile does not provide simultaneous OpenAI and Messages backend profiles in one instance.
 
+For everyday Step Code use, the `sr` launcher automates this setup with an isolated configuration, automatic Router startup, readiness checks, and session restore. See [Step Code launcher](step-code.md).
+
 ## CLI
 
 Existing commands are preserved:
@@ -270,7 +272,8 @@ Both profiles pass integration tests against the official v0.5.0 image with a lo
 - **Executed offline:** configuration-rendering unit tests and local Mock/loopback tests.
 - **Executed with the official Router image and local Mock:** both profiles, including Messages dynamic routing, explicit aliases, JSON/SSE, tool-error history, session affinity, and authentication propagation; OpenAI connectivity, 53 routing cases, tool loop, and streaming regressions.
 - **Independent in-process validation:** the OpenAI A–G cache mock completes 28 requests without traversing the Router container or Mock HTTP server.
-- **Not executed:** real Step Plan, real Step Code CLI, and resume stability.
+- **Executed with the real Step Code CLI:** historical direct-Mock launcher checks passed 38 checks with CLI `0.1.3`. The current official-Router-image run passed 6 cases with 7 model POSTs: real read-tool success, fixed Flash restore after the tool loop, auto restore, three-layer no-key reuse of an existing compatible Router, configuration-mismatch rejection, and confirmed identity-bound cleanup. The earlier no-key false positive is not used as evidence. See [step-code.md](step-code.md).
+- **Not executed:** real Step Plan, interactive TTY Step Code sessions, and real daily coding tasks.
 - **Historical evidence, separate from current profile validation:** Phase 5D-1C reported real Step Plan/Step Code Messages results. Those results are not a validation pass for this product version; the real HTTPS upstream body was not directly observed, and one historical resume produced an empty answer despite exit 0 and HTTP 200.
 
 ## Security and ignored artifacts
@@ -297,4 +300,4 @@ The repository contains no credentials or raw real-provider request/response log
 - `step-router-v2` remains a fixed Step 5 baseline; use `step-router` for native dynamic routing.
 - The native baseline is deterministic rule routing, not a trained semantic classifier.
 - Automatic `step-router` routing is mock-validated for client `reasoning_effort` values `low`, `medium`, and `high`. v0.5.0 has no native request-effort signal that can safely keep `xhigh` and `max` away from Flash; use `step-5-explicit` for those values.
-- Both profiles are validated against the official Router image with a local Mock upstream. Real Step Plan, real Step Code CLI, and resume stability remain unvalidated; historical Phase 5D-1C evidence is separate.
+- Both profiles are validated against the official Router image with a local Mock upstream. The `sr` launcher is validated offline, with the real CLI against a direct local Mock, and with the real CLI plus official Router image plus local Mock. Real Step Plan, interactive TTY sessions, and daily coding tasks remain unvalidated; historical Phase 5D-1C evidence is separate.

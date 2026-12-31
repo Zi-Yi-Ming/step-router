@@ -112,6 +112,9 @@ def _dispatch(argv):
     if argv[:1] == ["router"]:
         from . import router
         return router.main(argv[1:])
+    if argv[:1] == ["code"]:
+        from . import launcher
+        return launcher.main(argv[1:])
     if argv[:1] == ["verify"]:
         from . import verify
         return verify.main(argv[1:])
@@ -127,7 +130,8 @@ def _dispatch(argv):
 
 def _run_lab(argv):
     parser = argparse.ArgumentParser(description="Step Router | cache-aware routing lab",
-                                     epilog="More commands: decide --help (single turn), report --help (JSONL import)")
+                                     epilog="More commands: code --help (Step Code launcher), "
+                                            "decide --help (single turn), report --help (JSONL import)")
     parser.add_argument("cmd", choices=["demo", "smoke", "probe"])
     parser.add_argument("--size-k", type=int, choices=[1, 8, 16, 32, 64], default=8)
     parser.add_argument("--target", choices=["direct", "router", "both"])

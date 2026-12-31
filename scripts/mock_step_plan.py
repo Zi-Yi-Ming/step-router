@@ -3,12 +3,44 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+PUBLIC_MODELS = (
+    "step-router", "step-5-explicit", "step-3.7-flash-explicit",
+    "step-router-v2", "vllm-sr/auto", "stepthesis/step5", "stepthesis/step37-flash",
+)
+
+
+class RequestLimiter:
+    def __init__(self, max_requests: int | None = None) -> None:
+        if max_requests is not None and max_requests < 0:
+            raise ValueError("max_requests must be non-negative")
+        self.max_requests = max_requests
+        self.accepted_requests = 0
+        self.rejected_requests = 0
+        self.lock = threading.Lock()
+
+    def try_accept(self) -> bool:
+        with self.lock:
+            if self.max_requests is not None and self.accepted_requests >= self.max_requests:
+                self.rejected_requests += 1
+                return False
+            self.accepted_requests += 1
+            return True
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "enforcement": "hard" if self.max_requests is not None else "disabled",
+                "hard_limit": self.max_requests,
+                "accepted_requests": self.accepted_requests,
+                "rejected_requests": self.rejected_requests,
+            }
 
 
 def authorization_fingerprint(value: str) -> str:
@@ -51,8 +83,29 @@ def _has_tool_result(body: dict[str, Any]) -> bool:
     )
 
 
-def _wants_tool_call(body: dict[str, Any]) -> bool:
-    return bool(body.get("tools")) and body.get("tool_choice") != "none" and not _has_tool_result(body)
+def _wants_tool_call(body: dict[str, Any], *, messages_api: bool = False) -> bool:
+    if _has_tool_result(body) or not body.get("tools") or body.get("tool_choice") == "none":
+        return False
+    if messages_api and _wants_read_tool_call(body):
+        return True
+    if messages_api and any("[MOCK_TEXT]" in _message_text(message) for message in _messages(body)):
+        return False
+    if body.get("tool_choice") is not None:
+        return True
+    if messages_api:
+        # Real Step Code Messages sessions send tools without a tool_choice.
+        # Only opt into a synthetic tool call when the prompt asks for one.
+        return any("[MOCK_TOOL]" in _message_text(message) for message in _messages(body))
+    return True
+
+
+def _wants_read_tool_call(body: dict[str, Any]) -> bool:
+    return (
+        not _has_tool_result(body)
+        and bool(body.get("tools"))
+        and body.get("tool_choice") != "none"
+        and any("[MOCK_READ_OK]" in _message_text(message) for message in _messages(body))
+    )
 
 
 def _tool_name(body: dict[str, Any]) -> str:
@@ -75,8 +128,21 @@ def _includes_usage(body: dict[str, Any]) -> bool:
     return isinstance(stream_options, dict) and stream_options.get("include_usage") is True
 
 
-def build_mock_response(body: dict[str, Any]) -> dict[str, Any]:
-    model = body.get("model") or "mock-model"
+def simulated_response_model(body: dict[str, Any]) -> str | None:
+    """Return the upstream model a real Router would report for this request model."""
+    model = body.get("model")
+    if model == "step-router":
+        text = " ".join(_message_text(message) for message in _messages(body))
+        return "mock-flash" if "[MOCK_ROUTE_FLASH]" in text else "mock-step-5"
+    if model == "step-5-explicit":
+        return "mock-step-5"
+    if model == "step-3.7-flash-explicit":
+        return "mock-flash"
+    return None
+
+
+def build_mock_response(body: dict[str, Any], response_model: str | None = None) -> dict[str, Any]:
+    model = response_model or body.get("model") or "mock-model"
     if _wants_tool_call(body):
         message = {
             "role": "assistant",
@@ -102,8 +168,8 @@ def build_mock_response(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_mock_stream_chunks(body: dict[str, Any]) -> list[dict[str, Any]]:
-    model = body.get("model") or "mock-model"
+def build_mock_stream_chunks(body: dict[str, Any], response_model: str | None = None) -> list[dict[str, Any]]:
+    model = response_model or body.get("model") or "mock-model"
     created = int(datetime.now(timezone.utc).timestamp())
 
     def chunk(choices: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
@@ -147,11 +213,13 @@ def build_mock_stream_chunks(body: dict[str, Any]) -> list[dict[str, Any]]:
     return chunks
 
 
-def build_messages_response(body: dict[str, Any]) -> dict[str, Any]:
-    if _wants_tool_call(body):
+def build_messages_response(body: dict[str, Any], response_model: str | None = None) -> dict[str, Any]:
+    if _wants_tool_call(body, messages_api=True):
+        read_call = _wants_read_tool_call(body)
         content = [{
             "type": "tool_use", "id": "call_mock_1",
-            "name": _tool_name(body), "input": {"term": "mock"},
+            "name": "read" if read_call else _tool_name(body),
+            "input": {"path": "note.txt"} if read_call else {"term": "mock"},
         }]
         stop_reason = "tool_use"
     else:
@@ -162,7 +230,7 @@ def build_messages_response(body: dict[str, Any]) -> dict[str, Any]:
         "id": "msg-step-router-mock",
         "type": "message",
         "role": "assistant",
-        "model": body.get("model") or "mock-model",
+        "model": response_model or body.get("model") or "mock-model",
         "content": content,
         "stop_reason": stop_reason,
         "stop_sequence": None,
@@ -170,8 +238,8 @@ def build_messages_response(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_messages_stream_chunks(body: dict[str, Any]) -> list[dict[str, Any]]:
-    response = build_messages_response(body)
+def build_messages_stream_chunks(body: dict[str, Any], response_model: str | None = None) -> list[dict[str, Any]]:
+    response = build_messages_response(body, response_model)
     events = [{
         "type": "message_start",
         "message": {**response, "content": [], "stop_reason": None, "usage": {"input_tokens": 20, "output_tokens": 0}},
@@ -199,17 +267,53 @@ def build_messages_stream_chunks(body: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 class MockStepPlanHandler(BaseHTTPRequestHandler):
+    def _request_limiter(self) -> RequestLimiter:
+        limiter = getattr(self.server, "request_limiter", None)
+        if limiter is None:
+            limiter = RequestLimiter(getattr(self.server, "max_requests", None))
+            self.server.request_limiter = limiter
+        return limiter
+
     def do_GET(self):
+        if self.path == "/stats":
+            payload = json.dumps(self._request_limiter().snapshot()).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if self.path == "/health":
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"ok")
             return
+        if self.path == "/v1/models":
+            payload = json.dumps({
+                "object": "list",
+                "data": [{"id": name, "object": "model"} for name in PUBLIC_MODELS],
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         self.send_error(404)
 
     def do_POST(self):
-        if self.path not in {"/step_plan/v1/chat/completions", "/step_plan/v1/messages"}:
+        if self.path not in {"/step_plan/v1/chat/completions", "/step_plan/v1/messages", "/v1/messages"}:
             self.send_error(404)
+            return
+        if not self._request_limiter().try_accept():
+            payload = json.dumps({
+                "error": {"type": "rate_limit_error", "message": "mock POST request limit exceeded"},
+            }).encode()
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
             return
         length = int(self.headers.get("Content-Length", "0"))
         try:
@@ -217,10 +321,13 @@ class MockStepPlanHandler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             self.send_error(400)
             return
+        simulate = getattr(self.server, "simulate_router_upstream", False)
+        response_model = simulated_response_model(body) if simulate else None
         record = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "path": self.path,
             "model": body.get("model"),
+            "response_model": response_model or body.get("model"),
             "authorization_present": bool(self.headers.get("Authorization")),
             "authorization_sha256": authorization_fingerprint(self.headers.get("Authorization", "")),
             "x_api_key_present": bool(self.headers.get("x-api-key")),
@@ -238,7 +345,11 @@ class MockStepPlanHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            chunks = build_messages_stream_chunks(body) if self.path.endswith("/messages") else build_mock_stream_chunks(body)
+            chunks = (
+                build_messages_stream_chunks(body, response_model)
+                if self.path.endswith("/messages")
+                else build_mock_stream_chunks(body, response_model)
+            )
             for chunk in chunks:
                 if self.path.endswith("/messages"):
                     self.wfile.write(("event: " + chunk["type"] + "\ndata: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode())
@@ -255,7 +366,11 @@ class MockStepPlanHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps({"error": {"message": "mock request error"}}).encode())
             return
-        response = build_messages_response(body) if self.path.endswith("/messages") else build_mock_response(body)
+        response = (
+            build_messages_response(body, response_model)
+            if self.path.endswith("/messages")
+            else build_mock_response(body, response_model)
+        )
         encoded = json.dumps(response, ensure_ascii=False).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -271,12 +386,25 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=18080)
     parser.add_argument("--record", type=Path, default=ROOT / "results" / "mock-requests.jsonl")
+    parser.add_argument("--port-file", type=Path, default=None)
+    parser.add_argument("--simulate-router-upstream", action="store_true")
+    parser.add_argument("--max-requests", type=int, default=None,
+                        help="hard limit for accepted POST requests (default: unlimited)")
     args = parser.parse_args()
+    if args.max_requests is not None and args.max_requests < 0:
+        parser.error("--max-requests must be non-negative")
     args.record.parent.mkdir(parents=True, exist_ok=True)
     args.record.write_text("", encoding="utf-8")
     server = ThreadingHTTPServer(("127.0.0.1", args.port), MockStepPlanHandler)
     server.record_path = args.record
-    print(f"mock_step_plan listening on 127.0.0.1:{args.port}", flush=True)
+    server.simulate_router_upstream = args.simulate_router_upstream
+    server.max_requests = args.max_requests
+    server.request_limiter = RequestLimiter(args.max_requests)
+    actual_port = server.server_address[1]
+    if args.port_file is not None:
+        args.port_file.parent.mkdir(parents=True, exist_ok=True)
+        args.port_file.write_text(str(actual_port), encoding="utf-8")
+    print(f"mock_step_plan listening on 127.0.0.1:{actual_port}", flush=True)
     server.serve_forever()
     return 0
 

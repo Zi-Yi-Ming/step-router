@@ -34,12 +34,14 @@ def chat_url(base_url: str) -> str:
     return raw if raw.endswith("/chat/completions") else raw + "/chat/completions"
 
 
-def step_plan_base_url(env: Mapping[str, str]) -> str:
+def step_plan_base_url(env: Mapping[str, str], *, allow_local_mock_without_key: bool = False) -> str:
     raw = env.get("STEP_PLAN_BASE_URL", DEFAULT_STEP_PLAN_BASE_URL).strip().rstrip("/")
     if raw == DEFAULT_STEP_PLAN_BASE_URL:
         return raw
     # Only the local integration harness uses HTTP, with a dummy value.
-    if resolve_api_key(env) == "validation-only" and re.fullmatch(
+    api_key = resolve_api_key(env)
+    mock_key_allowed = api_key == "validation-only" or (allow_local_mock_without_key and not api_key)
+    if mock_key_allowed and re.fullmatch(
         r"http://(?:127[.]0[.]0[.]1|host[.]docker[.]internal):[1-9][0-9]{0,4}/step_plan/v1",
         raw,
     ):
@@ -51,14 +53,18 @@ def resolve_api_key(env: Mapping[str, str]) -> str:
     return env.get("STEP_PLAN_API_KEY", "").strip()
 
 
+def validate_router_base_url(url: str) -> str:
+    value = url.strip().rstrip("/")
+    if not re.fullmatch(r"https?://(?:127[.]0[.]0[.]1|localhost|\[::1\])(?::[0-9]{1,5})?/v1", value):
+        raise ValueError("Expected a loopback router endpoint ending in /v1")
+    if urlsplit(value).port == 0:
+        raise ValueError("Invalid router port")
+    return value
+
+
 def router_base_url(env: Mapping[str, str]) -> str:
     url = env.get("STEPTHESIS_ROUTER_BASE_URL", env.get("STEP_ROUTER_BASE_URL", DEFAULT_ROUTER_BASE_URL))
-    url = url.strip().rstrip("/")
-    if not re.fullmatch(r"https?://(?:127[.]0[.]0[.]1|localhost|\[::1\])(?::[0-9]{1,5})?/v1", url):
-        raise ValueError("Expected a loopback router endpoint ending in /v1")
-    if urlsplit(url).port == 0:
-        raise ValueError("Invalid router port")
-    return url
+    return validate_router_base_url(url)
 
 
 def selected_model_keys(selected: str) -> list[str]:

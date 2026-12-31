@@ -130,6 +130,45 @@ class MessagesLoopbackTests(unittest.TestCase):
             })
         self.assertEqual(raised.exception.code, 404)
 
+    def test_models_endpoint_lists_router_aliases(self):
+        with urlopen(f"http://127.0.0.1:{self.server.server_port}/v1/models", timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            payload = json.load(response)
+        names = {item["id"] for item in payload["data"]}
+        self.assertTrue({"step-router", "step-5-explicit", "step-3.7-flash-explicit"}.issubset(names))
+        self.assertFalse(self.record.exists())
+
+    def test_direct_messages_path_is_supported_for_step_code_launcher_checks(self):
+        body = {
+            "model": "step-router", "max_tokens": 64, "stream": True,
+            "messages": [{"role": "user", "content": "PHASE_B_DIRECT_MARKER"}],
+        }
+        with self.post("/v1/messages", body, api_key="step-router-local") as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers["Content-Type"], "text/event-stream")
+            raw = response.read().decode("utf-8")
+        events = [json.loads(line[5:].strip()) for line in raw.splitlines() if line.startswith("data:")]
+        self.assertEqual(events[0]["type"], "message_start")
+        self.assertEqual(events[-1]["type"], "message_stop")
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        self.assertEqual(record["path"], "/v1/messages")
+        self.assertEqual(record["model"], "step-router")
+        self.assertTrue(record["x_api_key_present"])
+        self.assertNotIn("step-router-local", self.record.read_text(encoding="utf-8"))
+
+    def test_simulated_router_upstream_records_response_model_separately(self):
+        self.server.simulate_router_upstream = True
+        body = {
+            "model": "step-router", "max_tokens": 64, "stream": True,
+            "messages": [{"role": "user", "content": "translate [MOCK_ROUTE_FLASH]"}],
+        }
+        with self.post("/v1/messages", body, api_key="validation-only") as response:
+            raw = response.read().decode("utf-8")
+        self.assertIn('"model": "mock-flash"', raw)
+        record = json.loads(self.record.read_text(encoding="utf-8"))
+        self.assertEqual(record["model"], "step-router")
+        self.assertEqual(record["response_model"], "mock-flash")
+
     def test_messages_sse_and_tool_error_are_preserved(self):
         body = {
             "model": "mock-step-5", "max_tokens": 64, "stream": True,
