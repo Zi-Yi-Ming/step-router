@@ -41,6 +41,17 @@ The rules support common Chinese and English phrases. They do not understand arb
 
 ## Start
 
+Two protocol profiles share the routing configuration:
+
+```bash
+python -m step_router router start                    # openai (default)
+python -m step_router router start --profile openai
+python -m step_router router start --profile messages
+python -m step_router router validate --profile messages
+```
+
+`start` and `validate` use the same renderer. Stop the current instance before switching profiles. OpenAI remains the default for existing Chat Completions clients.
+
 Use Python 3.12 and install the declared dependency:
 
 ```bash
@@ -117,6 +128,12 @@ After finishing client requests, stop and remove the container:
 python -m step_router router stop
 ```
 
+## Anthropic Messages for Step Code
+
+Start the opt-in Messages profile and manually point an Anthropic-compatible Step Code provider at `http://127.0.0.1:8899/v1`, using `step-router`, `step-5-explicit`, or `step-3.7-flash-explicit`. The client calls `/v1/messages`; Semantic Router forwards to `https://api.stepfun.com/step_plan/v1/messages` with `x-api-key` authentication. The `/step_plan/v1` base path is required.
+
+Messages and OpenAI use identical entrypoints, recipes, model references, priorities, and tool-loop rules. The differences are limited to the listener API, model `api_format`, backend provider, and auth fields. There is no Python inference proxy, Decision Model, cache-aware switching, or Hold policy. Step Code's global configuration is not modified automatically.
+
 ## Inspect the selected model
 
 Semantic Router returns public routing headers:
@@ -176,14 +193,19 @@ python -m unittest discover -s tests -v
 python -m compileall -q step_router scripts tests
 VLLM_SR_BIN=/path/to/vllm-sr python -m step_router router validate
 python scripts/integration_mock.py
+python scripts/integration_mock.py --profile messages
 ```
 
-The Docker integration uses the official v0.5.0 image, a local mock Step Plan backend, a unique container name, an owner label, dynamic ports, and temporary directories. It checks both response headers and the final request received by the mock backend. The final A–G cache regression is a separate Python in-process mock run (28 requests); it does not traverse the Router container and is not real Step Plan evidence.
+The Docker integration uses the official v0.5.0 image, a local mock Step Plan backend, a unique container name, an owner label, dynamic ports, and temporary directories. It checks both response headers and the final request received by the mock backend. Both profiles pass this integration: OpenAI covers connectivity, 53 routing cases, tool loop, and streaming regressions; Messages covers dynamic routing, both explicit aliases, JSON/SSE, tool-error history, session affinity, and authentication propagation. The OpenAI A–G cache regression is a separate Python in-process mock run (28 requests); it does not traverse the Router container or Mock HTTP server and is not real Step Plan evidence.
+
+The Messages profile passes official-image integration with a local Mock upstream. Session-affinity preservation within the checked tool loop is not task-level Hold. Historical Phase 5D-1C real Step Plan/Step Code results remain separate prior evidence, not a pass for the current product version.
 
 ## Not yet validated
 
 - real Step Plan responses;
 - real Coding Agent sessions;
+- real Step Code CLI calls;
+- resume stability;
 - routing quality or task success;
 - cache-aware online routing;
 - automatic reasoning-effort scheduling;

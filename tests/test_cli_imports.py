@@ -73,9 +73,11 @@ CASES = (
     ("top_help", ["--help"], 0, FORBIDDEN | {"step_router.experiment"}, REQUIRED),
     ("router_help", ["router", "--help"], 0, FORBIDDEN, REQUIRED | {"step_router.router", "step_router.env", "step_router.settings"}),
     ("router_start", ["router", "start", "--container-name", "step-router-cli-test"], 2, FORBIDDEN, REQUIRED | {"step_router.router", "step_router.env", "step_router.settings"}),
+    ("router_start_messages", ["router", "start", "--profile", "messages", "--container-name", "step-router-cli-test"], 2, FORBIDDEN, REQUIRED | {"step_router.router", "step_router.env", "step_router.settings"}),
     ("router_stop", ["router", "stop", "--container-name", "step-router-cli-test"], 0, FORBIDDEN, REQUIRED | {"step_router.router", "step_router.env", "step_router.settings"}),
     ("router_status", ["router", "status", "--container-name", "step-router-cli-test"], 0, FORBIDDEN, REQUIRED | {"step_router.router", "step_router.env", "step_router.settings"}),
     ("router_validate", ["router", "validate"], 0, FORBIDDEN, REQUIRED | {"step_router.router", "step_router.env", "step_router.settings"}),
+    ("router_validate_messages", ["router", "validate", "--profile", "messages"], 0, FORBIDDEN, REQUIRED | {"step_router.router", "step_router.env", "step_router.settings"}),
     ("decide", ["decide", "--prompt", "100", "--complexity", "0.5"], 0, FORBIDDEN - {"step_router.experiment"}, REQUIRED | {"step_router.experiment"}),
     ("demo", ["demo", "--out", "{out}"], 0, FORBIDDEN - {"step_router.experiment", "step_router.report"}, REQUIRED | {"step_router.experiment", "step_router.report"}),
 )

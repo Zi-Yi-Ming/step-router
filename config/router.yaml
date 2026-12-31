@@ -5,6 +5,7 @@ listeners:
     address: 127.0.0.1
     port: 8899
     timeout: 120s
+    __ROUTER_LISTENER_APIS__
 
 providers:
   defaults:
@@ -12,28 +13,30 @@ providers:
   models:
     - name: step5
       provider_model_id: "__STEP5_MODEL_ID__"
-      api_format: openai
+      api_format: __ROUTER_API_FORMAT__
       capabilities: [chat]
       backend_refs:
         - name: step-plan-step5
-          provider: openai-compatible
+          provider: __ROUTER_BACKEND_PROVIDER__
           endpoint: "__STEP_PLAN_BASE_URL__"
           protocol: "__STEP_PLAN_PROTOCOL__"
           weight: 100
           auth:
+            __ROUTER_AUTH_EXTRA__
             api_key_env: STEP_PLAN_API_KEY
 
     - name: step37-flash
       provider_model_id: "__STEP37_FLASH_MODEL_ID__"
-      api_format: openai
+      api_format: __ROUTER_API_FORMAT__
       capabilities: [chat]
       backend_refs:
         - name: step-plan-step37-flash
-          provider: openai-compatible
+          provider: __ROUTER_BACKEND_PROVIDER__
           endpoint: "__STEP_PLAN_BASE_URL__"
           protocol: "__STEP_PLAN_PROTOCOL__"
           weight: 100
           auth:
+            __ROUTER_AUTH_EXTRA__
             api_key_env: STEP_PLAN_API_KEY
 
 entrypoints:

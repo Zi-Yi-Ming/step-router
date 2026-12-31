@@ -2,14 +2,15 @@
 
 [English](README.md) · 简体中文 · [运行说明](docs/runtime.md) · [原生路由](docs/native-routing.md)
 
-面向 Step 5 与 Step 3.7 Flash 的轻量、OpenAI 兼容路由，由 vLLM Semantic Router 驱动。
+面向 Coding Agent 与日常开发的轻量 Step Plan 路由，由官方 vLLM Semantic Router 驱动。
 
-Step Router 是一个独立的研究原型，面向 Coding Agent 流量。它提供 OpenAI 兼容的 Chat Completions 入口，并由上游 vLLM Semantic Router 在 Step 5 与 Step 3.7 Flash 之间选模。当前在线路径使用确定性的 Keyword、Conversation 和 Context 规则；Python 不参与实时请求的选模。
+Step Router 提供默认的 OpenAI Chat Completions 或可选的 Anthropic Messages 原生入口，并由上游 vLLM Semantic Router 在 Step 5 与 Step 3.7 Flash 之间选模。在线路径使用确定性的 Keyword、Conversation 和 Context 规则；Python 不代理实时请求，也不参与选模。仓库保留离线研究工具，但它们不属于在线选模路径。
 
 本项目不是 StepFun 官方服务，与 StepFun 的托管产品没有隶属关系。
 
 ## 功能
 - 面向 `127.0.0.1:8899` 的 OpenAI 兼容 Chat Completions 入口。
+- 为 Step Code 提供可选的 `/v1/messages` 原生 Anthropic Messages 入口。
 - 通过 vLLM Semantic Router v0.5.0 进行自动规则路由。
 - 支持显式指定 Step 5 或 Step 3.7 Flash，并提供离线研究工具。
 
@@ -28,6 +29,7 @@ python -m pip install -r requirements.txt
 | --- | --- |
 | `python -m step_router demo` | 无；离线运行 |
 | `python -m step_router router start` | Docker 与 `STEP_PLAN_API_KEY` |
+| `python -m step_router router start --profile messages` | Docker 与 `STEP_PLAN_API_KEY` |
 | `python -m step_router router status` | Docker |
 
 可选的离线配置校验与启动步骤分开：
@@ -70,6 +72,29 @@ Invoke-RestMethod http://127.0.0.1:8899/v1/models
 ```
 
 返回的模型列表应包含 `step-router`。如果容器刚启动，请稍等后重试。该检查只证明本地 HTTP 服务和入口已可访问，不能证明上游 API Key 有效或真实模型请求会成功。
+
+## 协议 profile
+
+默认 `openai` 保持现有 Chat Completions 行为；`messages` 可选择启用同一 loopback 端口上的原生 Anthropic Messages。一个运行中的 Router 实例只提供一个 profile，切换前请先停止实例。
+
+```bash
+python -m step_router router validate --profile openai
+python -m step_router router validate --profile messages
+python -m step_router router start --profile messages
+```
+
+`start` 与 `validate` 使用相同的 profile 选择和渲染代码，并会拒绝非法 profile。`STEP_PLAN_PROTOCOL` 仍只表示 HTTP/HTTPS scheme，不表示 API format。
+
+为 Step Code 手动配置 Anthropic 兼容提供方：
+
+```text
+Base URL: http://127.0.0.1:8899/v1
+Model: step-router
+```
+
+自动路由使用 `step-router`，固定 Step 5 使用 `step-5-explicit`，固定 Flash 使用 `step-3.7-flash-explicit`。Step Code 会追加 `/messages`；上游 base 必须保留 `https://api.stepfun.com/step_plan/v1`，最终路径才是 `/step_plan/v1/messages`。Step Router 不会修改 Step Code 的全局配置。
+
+Messages profile 与 OpenAI 共用 entrypoints、recipes、原生信号、优先级、保守的工具循环升级策略和显式别名。它不引入 Decision Model、缓存感知切换、Hold 策略或 Python 推理代理。同一个运行实例不能同时为两种协议提供不同的原生 backend profile。
 
 ## 客户端接入
 ```text
@@ -121,8 +146,16 @@ Kai、Vela 和 Pico 是实验候选模型，不是默认在线路由策略。历
 - [原生路由规则、响应头和示例](docs/native-routing.md)。
 - [贡献指南](CONTRIBUTING.md)。
 
+## 验证状态
+`openai` 与 `messages` 两套 profile 均已通过官方 vLLM Semantic Router v0.5.0 镜像与本地 Mock 上游的集成验收。
+
+- Messages 覆盖动态路由、两个显式别名、JSON/SSE、工具错误历史、会话标识和鉴权传播。
+- OpenAI 原有 53 个路由用例及 connectivity、工具循环、流式回归均通过。
+- A–G cache mock 属于独立的进程内验证，不经过 Router 或 Mock HTTP 服务。
+
+当前产品版本尚未验证真实 Step Plan、真实 Step Code CLI 和 resume 稳定性。历史 Phase 5D-1C 结果仍作为独立既有证据保留。
+
 ## 限制
-- 独立研究原型，不是 StepFun 官方服务。
-- 原生路由只经过 mock 验证，尚未验证真实 Step Plan 响应或真实 Coding Agent 会话。
+- 独立产品，不是 StepFun 官方服务。
 - 未实现缓存感知的在线路由或自动 reasoning-effort 调度。
 - 合成评测标签不衡量真实回答质量、任务成功率、费用节省或缓存收益。

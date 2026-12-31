@@ -2,7 +2,7 @@
 
 [Project overview](../README.md) · [Architecture](architecture.md) · [Experiment protocol](experiment.md)
 
-**Research toolkit for cache experiments and deterministic native model routing, built on vLLM Semantic Router.**
+**Lightweight Step Plan routing for Coding Agents and development, built on official vLLM Semantic Router. Offline research tools remain separate from the online path.**
 
 Step Router is an independent research prototype for comparing `step-5` and `step-3.7-flash` under multi-turn, long-context agent workloads. It provides a lightweight offline policy lab, a single streaming API client, a reproducible cache experiment engine, and operational integration with the official vLLM Semantic Router `v0.5.0` image.
 
@@ -26,6 +26,7 @@ The demo writes an interactive HTML report under `results/demo-*/report.html`.
 | --- | --- |
 | `python -m step_router demo` | Python 3.12; offline |
 | `python -m step_router router start` | Python 3.12, PyYAML, a usable Docker daemon, and `STEP_PLAN_API_KEY` |
+| `python -m step_router router start --profile messages` | Same as `start`; enables native Anthropic Messages |
 | `python -m step_router router status` | Docker; does not read `.env` |
 
 Optional offline configuration validation is separate from startup:
@@ -54,6 +55,39 @@ Invoke-RestMethod http://127.0.0.1:8899/v1/models
 ```
 
 The returned model list should contain `step-router`. If the container was just started, wait and retry. This check only proves that the local HTTP service and entrypoint are reachable; it does not prove that the upstream API Key is valid or that a real model request will succeed.
+
+## Router profiles
+
+`openai` is the default. Omitting `--profile` is equivalent to `--profile openai`; existing OpenAI clients keep using `/v1/chat/completions`. `messages` enables the native Anthropic Messages listener API at `/v1/messages`.
+
+```bash
+python -m step_router router validate
+python -m step_router router validate --profile openai
+python -m step_router router validate --profile messages
+python -m step_router router start --profile messages
+```
+
+`start` and `validate` resolve the same profile and call the same renderer. Invalid profile names are rejected. Both render the single `config/router.yaml` template to the filename required by the Docker command, `config/router.runtime.yaml`, after the existing endpoint, model identity, duplicate-key, and backend checks.
+
+| Field | `openai` | `messages` |
+| --- | --- | --- |
+| Listener API | Chat Completions (default) | `apis.messages: {}` |
+| Model `api_format` | `openai` | `messages` |
+| Backend provider | `openai-compatible` | `anthropic-compatible` |
+| Auth | Default Bearer authorization | `header: x-api-key`, `prefix: ""` |
+| Credential reference | `STEP_PLAN_API_KEY` | `STEP_PLAN_API_KEY` |
+
+Both profiles retain the same entrypoints, recipes, native Keyword/Conversation/Context signals, priorities, default model, explicit aliases, and conservative tool-loop upgrade. `STEP_PLAN_PROTOCOL` remains only the HTTP/HTTPS scheme. The upstream base URL must remain `https://api.stepfun.com/step_plan/v1`; Messages then targets `/step_plan/v1/messages`. Using `/step_plan` would target `/step_plan/messages` and return 404.
+
+For Step Code, manually configure:
+
+```text
+Protocol: Anthropic Messages
+Base URL: http://127.0.0.1:8899/v1
+Model: step-router (or step-5-explicit / step-3.7-flash-explicit)
+```
+
+No Step Code global configuration is read or modified. A running instance serves one profile; stop it before switching. The profile does not provide simultaneous OpenAI and Messages backend profiles in one instance.
 
 ## CLI
 
@@ -99,6 +133,7 @@ python -m step_router router stop
 Router lifecycle notes:
 
 - `start` and `validate` read `.env`; `status` and `stop` do not.
+- `start` and `validate` default to the OpenAI profile; `--profile messages` opts into native Messages.
 - `validate` can use a validation-only key and does not require a real credential.
 - `validate` is optional and is not a prerequisite for `start`.
 - `start` requires `STEP_PLAN_API_KEY` and passes it to the container by environment-variable name.
@@ -223,9 +258,20 @@ python -m unittest discover -s tests -v
 python -m compileall -q step_router scripts tests
 python -m step_router router validate
 python scripts/integration_mock.py
+python scripts/integration_mock.py --profile messages
 ```
 
-`integration_mock.py` starts a local mock Step Plan backend and the real Router container, verifies the native dynamic entrypoint, both explicit aliases, preserved static entrypoints, tool calling, SSE, usage, authorization propagation, model selection, and `/step_plan/v1` path preservation, then cleans up the container and runtime config. Its final A–G cache regression is a separate Python in-process `_mock_transport` run: it validates experiment instrumentation and mock provenance, does not traverse the Router container or mock HTTP server, and is reported separately from Router upstream requests.
+`integration_mock.py` starts a local mock Step Plan backend and the real Router container, verifies the native dynamic entrypoint, both explicit aliases, preserved static entrypoints, tool calling, SSE, usage, authorization propagation, model selection, and `/step_plan/v1` path preservation, then cleans up the container and runtime config. In OpenAI mode, its final A–G cache regression is a separate Python in-process `_mock_transport` run: it validates experiment instrumentation and mock provenance, does not traverse the Router container or mock HTTP server, and is reported separately from Router upstream requests.
+
+Both profiles pass integration tests against the official v0.5.0 image with a local Mock upstream. The Messages mode checks `/v1/messages` JSON and complete SSE text-event sequences, dynamic routing, both explicit aliases, `/step_plan/v1/messages` path preservation, `x-api-key` fingerprint propagation, stable `x-session-affinity` within the checked tool loop, and `tool_result.is_error=true` with matching assistant `tool_use` and user `tool_result` history. It skips OpenAI-only verification, routing matrix, tool loop, stream checks, and cache experiments; skipped report fields are `null`. Session-affinity preservation is not task-level Hold. OpenAI mode passes the existing 53 routing cases plus connectivity, tool-loop, and streaming regressions.
+
+### Evidence levels
+
+- **Executed offline:** configuration-rendering unit tests and local Mock/loopback tests.
+- **Executed with the official Router image and local Mock:** both profiles, including Messages dynamic routing, explicit aliases, JSON/SSE, tool-error history, session affinity, and authentication propagation; OpenAI connectivity, 53 routing cases, tool loop, and streaming regressions.
+- **Independent in-process validation:** the OpenAI A–G cache mock completes 28 requests without traversing the Router container or Mock HTTP server.
+- **Not executed:** real Step Plan, real Step Code CLI, and resume stability.
+- **Historical evidence, separate from current profile validation:** Phase 5D-1C reported real Step Plan/Step Code Messages results. Those results are not a validation pass for this product version; the real HTTPS upstream body was not directly observed, and one historical resume produced an empty answer despite exit 0 and HTTP 200.
 
 ## Security and ignored artifacts
 
@@ -251,4 +297,4 @@ The repository contains no credentials or raw real-provider request/response log
 - `step-router-v2` remains a fixed Step 5 baseline; use `step-router` for native dynamic routing.
 - The native baseline is deterministic rule routing, not a trained semantic classifier.
 - Automatic `step-router` routing is mock-validated for client `reasoning_effort` values `low`, `medium`, and `high`. v0.5.0 has no native request-effort signal that can safely keep `xhigh` and `max` away from Flash; use `step-5-explicit` for those values.
-- Native dynamic routing has not yet been validated against real Step Plan responses or real Coding Agent sessions.
+- Both profiles are validated against the official Router image with a local Mock upstream. Real Step Plan, real Step Code CLI, and resume stability remain unvalidated; historical Phase 5D-1C evidence is separate.
