@@ -13,6 +13,7 @@ Step Router 提供默认的 OpenAI Chat Completions 或可选的 Anthropic Messa
 - 为 Step Code 提供可选的 `/v1/messages` 原生 Anthropic Messages 入口。
 - 通过 vLLM Semantic Router v0.5.0 进行自动规则路由。
 - 支持显式指定 Step 5 或 Step 3.7 Flash，并提供离线研究工具。
+- `sr` 启动器：在任意项目目录通过 Step Router 运行原生 Step Code CLI，独立配置、自动启动 Router，并支持会话恢复。
 
 ## 快速开始
 使用 Python 3.12。启动路由器时，需要运行 Docker Desktop 或 Docker Engine。
@@ -96,6 +97,41 @@ Model: step-router
 
 Messages profile 与 OpenAI 共用 entrypoints、recipes、原生信号、优先级、保守的工具循环升级策略和显式别名。它不引入 Decision Model、缓存感知切换、Hold 策略或 Python 推理代理。同一个运行实例不能同时为两种协议提供不同的原生 backend profile。
 
+## Step Code 启动器（`sr`）
+
+`sr` 在任意项目目录启动原生 Step Code CLI，并通过 Messages profile 的 Router 路由模型。前提：Python 3.12、已安装 Step Code CLI（`step`）、运行中的 Docker daemon 且本地已有官方 Router 镜像、以及 Step Plan API Key。
+
+一次性配置（PowerShell）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/init_sr_credentials.ps1
+powershell -ExecutionPolicy Bypass -File scripts/install_sr.ps1
+# 按提示自行把输出目录加入 PATH，然后打开新的终端
+```
+
+`init_sr_credentials.ps1` 支持可选的 `-ProductHome <dir>`（否则依次使用 `STEP_ROUTER_HOME`、`%LOCALAPPDATA%\StepRouter`），以原子方式写入 `.env`，保留无关配置行和原有换行符，兼容 Windows PowerShell 5.1 与 PowerShell 7。`install_sr.ps1` 会拒绝覆盖无关的 `sr` 命令或非本工具生成的文件，并且不会修改 PATH 或 PowerShell Profile。
+
+日常使用（任意项目目录）：
+
+```text
+sr                       # 新会话，默认自动路由
+sr --model auto          # 显式自动路由
+sr --model step5         # 固定 Step 5
+sr --model flash         # 固定 Step 3.7 Flash
+sr -c                    # 恢复当前项目最近一次 Router 会话
+sr -r                    # 打开原生 Step Code 会话选择器
+sr --session <id>        # 恢复指定的 Router 会话（完整 ID 或唯一前缀）
+sr -c --model step5      # 恢复并切换模型
+sr doctor                # 只读诊断，不发送模型请求
+sr stop                  # 停止由 sr 管理的 Router 容器
+```
+
+`-c` 与 `--session <id>` 会恢复会话保存的路由模型（auto 保持 auto；固定的 Step 5/Flash 选择会保留，包括恢复时显式切换的 `sr -c --model flash` 等）。`--session` 只接受当前项目的会话 ID 或唯一前缀，不接受文件路径。`-r` 打开原生选择器，恢复历史；未指定 `--model` 时使用自动路由。
+
+原始 `step` 命令保留自己的账户、配置、模型与历史。`sr` 使用 `%LOCALAPPDATA%\StepRouter`（可用 `STEP_ROUTER_HOME` 覆盖）下的独立命名空间：独立 provider `step-router-local`、独立 `auth.json`、以及按项目隔离的原生会话目录（`p-<hash>`，避免 `foo-bar` 与 `foo\bar` 之类的路径撞名）。所有 CLI 子进程（正常启动、`doctor` 版本探针、模型发现）都由同一套隔离环境构造，移除继承的 `STEP_*`/`STEPCODE_*` 变量；`sr` 不会读取或复制 `~/.stepcode/auth.json`，不会写入 `~/.stepcode`，也不会把当前项目的 `.env` 当作 Router 凭据。原版 Step Code 的用户级 MCP、Skills、扩展和历史会话不会自动继承。`sr` 会关闭原生多智能体 workflow 能力（`STEP_DISABLE_WORKFLOW=1`），因为其附加的 system reminder 会遮挡用户请求，使 Router 的关键词信号无法命中；原始 `step` 不受影响。
+
+Router 容器（`step-router-messages`）在多个终端和项目间共享，按需自动启动，不会自动拉取镜像，会话退出后保持运行。每次启动带有随机 attempt 标签，失败清理只按完整容器 ID + 该标签删除本次创建的实例；`sr stop` 只会在名称、标签、镜像、完整容器 ID 和显式 `127.0.0.1` 端口映射全部校验通过后删除容器。配置目录、生命周期、清理层级与兼容细节见 [Step Code 启动器](docs/step-code.md)。
+
 ## 客户端接入
 ```text
 Base URL: http://127.0.0.1:8899/v1
@@ -142,6 +178,7 @@ vLLM Semantic Router 在转发请求前完成在线选模。复杂规则优先�
 Kai、Vela 和 Pico 是实验候选模型，不是默认在线路由策略。历史 Native E2E 延迟数据在适用处标记为 `unverified`。仓库不宣称已经确认真实 API 费用下降、Coding Agent 成功率提升或缓存收益。
 
 ## 文档
+- [Step Code 启动器（`sr`）](docs/step-code.md)。
 - [运行环境与凭据配置](docs/runtime.md)。
 - [原生路由规则、响应头和示例](docs/native-routing.md)。
 - [贡献指南](CONTRIBUTING.md)。
@@ -153,9 +190,19 @@ Kai、Vela 和 Pico 是实验候选模型，不是默认在线路由策略。历
 - OpenAI 原有 53 个路由用例及 connectivity、工具循环、流式回归均通过。
 - A–G cache mock 属于独立的进程内验证，不经过 Router 或 Mock HTTP 服务。
 
-当前产品版本尚未验证真实 Step Plan、真实 Step Code CLI 和 resume 稳定性。历史 Phase 5D-1C 结果仍作为独立既有证据保留。
+Step Code 启动器（`sr`）的验证层次：
+
+- 离线单元测试：784 项通过，0 失败、0 错误、0 跳过；另有 B0 FakeProbe 回归 43/43 通过。
+- 真实 Step Code CLI `0.1.3` + 本地 Mock（经生产启动器）：38 项检查通过（21 次 CLI 调用、17 次 Mock 请求），覆盖模型发现、provider、自动/覆盖后的模型持久化、撞名项目隔离、`--session` 校验、doctor 隔离、工具循环，以及不迁移原版凭据。
+- 真实 Step Code CLI + 官方 Router 镜像 + 本地 Mock：6 个 Case、7 次模型 POST 全部通过，覆盖真实 read 工具成功、工具循环后的固定 Flash 恢复、切回 auto 后的恢复、三层无 Key Router 复用、配置不匹配负对照及清理确认。历史无 Key 假阳性不作为本轮证据。
+
+当前版本尚未验证：真实交互式 TTY 会话、真实 Step Plan 上游、真实日常编程任务。历史 Phase 5D-1C 结果仍作为独立既有证据保留。
 
 ## 限制
 - 独立产品，不是 StepFun 官方服务。
 - 未实现缓存感知的在线路由或自动 reasoning-effort 调度。
 - 合成评测标签不衡量真实回答质量、任务成功率、费用节省或缓存收益。
+- `sr` 关闭 Step Code 的多智能体 workflow 能力，且不继承用户级 MCP、Skills、扩展或原版会话。
+- `sr -r` 可恢复历史，但在未指定 `--model` 时会回落到自动路由，因为原生选择器在启动后才确定会话。
+- 同一项目若通过不同路径写法（移动/重命名目录或 junction）访问，会使用新的按项目会话目录。
+- 本轮启动器修复后，官方 Router 镜像与 Docker 生命周期的真实复验尚未进行。

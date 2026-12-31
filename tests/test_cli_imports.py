@@ -19,20 +19,32 @@ argv = json.loads(sys.argv[1])
 before = set(sys.modules)
 import step_router.__main__ as cli
 after_import = set(sys.modules)
-inspection = json.dumps([{
-    "Id": "a" * 64,
-    "Image": "sha256:" + "b" * 64,
-    "Name": "/step-router-cli-test",
-    "Config": {"Image": "ghcr.io/vllm-project/semantic-router/vllm-sr:v0.5.0",
-               "Labels": {"step_router.owner": "step-router"}},
-    "State": {"Status": "running"},
-}])
+
+def inspection_payload(name):
+    return json.dumps([{
+        "Id": "a" * 64,
+        "Image": "sha256:" + "b" * 64,
+        "Name": "/" + name,
+        "Config": {
+            "Image": "ghcr.io/vllm-project/semantic-router/vllm-sr:v0.5.0",
+            "Labels": {
+                "step_router.owner": "step-router",
+                "step_router.purpose": "step-code",
+                "step_router.profile": "messages",
+                "step_router.config_sha256": "f" * 64,
+            },
+        },
+        "State": {"Status": "running"},
+        "HostConfig": {"PortBindings": {"8899/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8899"}]}},
+        "NetworkSettings": {"Ports": {"8899/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8899"}]}},
+    }])
 
 def fake_run(args, **kwargs):
     if args[0] == "docker":
         if "inspect" in args:
             if argv[1] in {"stop", "status"}:
-                return subprocess.CompletedProcess(args, 0, inspection, "")
+                name = args[2] if len(args) > 2 else "step-router-cli-test"
+                return subprocess.CompletedProcess(args, 0, inspection_payload(name), "")
             return subprocess.CompletedProcess(args, 1, "", "Error: No such object: step-router-cli-test")
         return subprocess.CompletedProcess(args, 0, "container-id", "")
     if "vllm-sr" in args[0]:
@@ -80,6 +92,17 @@ CASES = (
     ("router_validate_messages", ["router", "validate", "--profile", "messages"], 0, FORBIDDEN, REQUIRED | {"step_router.router", "step_router.env", "step_router.settings"}),
     ("decide", ["decide", "--prompt", "100", "--complexity", "0.5"], 0, FORBIDDEN - {"step_router.experiment"}, REQUIRED | {"step_router.experiment"}),
     ("demo", ["demo", "--out", "{out}"], 0, FORBIDDEN - {"step_router.experiment", "step_router.report"}, REQUIRED | {"step_router.experiment", "step_router.report"}),
+    (
+        "code_help", ["code", "--help"], 0, FORBIDDEN,
+        REQUIRED | {"step_router.launcher", "step_router.step_code", "step_router.env", "step_router.settings"},
+    ),
+    (
+        "code_stop", ["code", "stop"], 0, FORBIDDEN,
+        REQUIRED | {
+            "step_router.launcher", "step_router.step_code", "step_router.service",
+            "step_router.router", "step_router.env", "step_router.settings",
+        },
+    ),
 )
 
 
@@ -122,6 +145,14 @@ class CliImportBoundaryTests(unittest.TestCase):
             "--policies", "--live", "--out OUT",
         ):
             self.assertIn(text, result.stdout)
+
+    def test_code_help_does_not_import_service_or_router(self):
+        result, payload = run_cli(["code", "--help"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        loaded = set(payload["loaded_import"] + payload["loaded_main"])
+        self.assertNotIn("step_router.service", loaded)
+        self.assertNotIn("step_router.router", loaded)
+        self.assertNotIn("step_router.semantic_evaluation", loaded)
 
 
 if __name__ == "__main__":

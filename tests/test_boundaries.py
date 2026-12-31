@@ -28,6 +28,25 @@ class BoundaryTests(unittest.TestCase):
         dynamic = "http://127.0.0.1:23456/step_plan/v1"
         self.assertEqual(step_plan_base_url({"STEP_PLAN_API_KEY": "validation-only", "STEP_PLAN_BASE_URL": dynamic}), dynamic)
 
+    def test_fingerprint_only_mock_endpoint_requires_absent_or_dummy_key(self):
+        url = "http://host.docker.internal:18080/step_plan/v1"
+        with self.assertRaises(ValueError):
+            step_plan_base_url({"STEP_PLAN_BASE_URL": url})
+        self.assertEqual(
+            step_plan_base_url({"STEP_PLAN_BASE_URL": url}, allow_local_mock_without_key=True),
+            url,
+        )
+        with self.assertRaises(ValueError):
+            step_plan_base_url(
+                {"STEP_PLAN_BASE_URL": url, "STEP_PLAN_API_KEY": "real-looking-secret"},
+                allow_local_mock_without_key=True,
+            )
+        with self.assertRaises(ValueError):
+            step_plan_base_url(
+                {"STEP_PLAN_BASE_URL": "http://example.org/step_plan/v1"},
+                allow_local_mock_without_key=True,
+            )
+
     def test_router_credentials_are_separate(self):
         for key in ("", "test-local"):
             with tempfile.TemporaryDirectory() as tmp, patch("step_router.verify.request_chat") as call:
