@@ -18,7 +18,12 @@ SYNTHETIC_KEY = "sk-synthetic-r1-key_0123456789"
 
 
 def clean_env(**extra: str) -> dict[str, str]:
-    env = {key: value for key, value in os.environ.items() if not key.startswith(("STEP_", "STEPCODE_"))}
+    # Let each host find its own modules. Windows PowerShell 5.1 cannot load
+    # the PowerShell 7 Security module inherited from a pwsh CI step.
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith(("STEP_", "STEPCODE_")) and key.upper() != "PSMODULEPATH"
+    }
     env.update(extra)
     return env
 

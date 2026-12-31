@@ -227,11 +227,20 @@ class IsolatedConfigTests(unittest.TestCase):
             resolve_product_root({"STEP_ROUTER_HOME": "/tmp/sr-custom"}),
             Path("/tmp/sr-custom").resolve(),
         )
-        with patch.object(step_code.os, "name", "nt"):
+        if os.name == "nt":
+            local = Path("C:/Users/Example/AppData/Local")
+            roaming = Path("C:/Users/Example/AppData/Roaming")
             self.assertEqual(
-                step_code.default_product_root({"LOCALAPPDATA": "C:/Users/Example/AppData/Local"}),
-                Path("C:/Users/Example/AppData/Local") / "StepRouter",
+                step_code.default_product_root({"LOCALAPPDATA": str(local), "APPDATA": str(roaming)}),
+                local / "StepRouter",
             )
+            self.assertEqual(step_code.default_product_root({"APPDATA": str(roaming)}), roaming / "StepRouter")
+            self.assertEqual(step_code.default_product_root({}), Path.home() / "AppData" / "Local" / "StepRouter")
+        else:
+            self.assertEqual(
+                step_code.default_product_root({"XDG_DATA_HOME": "/tmp/data"}), Path("/tmp/data/step-router"),
+            )
+            self.assertEqual(step_code.default_product_root({}), Path.home() / ".local" / "share" / "step-router")
 
 
 class CliEnvironmentTests(unittest.TestCase):
@@ -415,7 +424,7 @@ class CliEnvironmentTests(unittest.TestCase):
             self.assertEqual(entry["input"], ["text"])
 
 
-MIGRATION_FAKE_CLI = (
+WINDOWS_MIGRATION_CLI = (
     "@echo off\r\n"
     "if not defined STEPCODE_LEGACY_AUTH_PATH (\r\n"
     "  if exist \"%USERPROFILE%\\.stepcode\\auth.json\" echo MIGRATED>\"%~dp0migrated.marker\"\r\n"
@@ -423,6 +432,25 @@ MIGRATION_FAKE_CLI = (
     "echo 9.9.9\r\n"
     "exit /b 0\r\n"
 )
+
+
+def write_migration_cli(directory: Path) -> Path:
+    """Simulate the native CLI's legacy auth fallback in a real subprocess."""
+    if os.name == "nt":
+        path = directory / "fake_step.cmd"
+        path.write_bytes(WINDOWS_MIGRATION_CLI.encode("ascii"))
+    else:
+        path = directory / "fake_step"
+        path.write_text(
+            '#!/bin/sh\n'
+            'if [ -z "$STEPCODE_LEGACY_AUTH_PATH" ] && [ -f "$HOME/.stepcode/auth.json" ]; then\n'
+            '    echo MIGRATED > "$(dirname "$0")/migrated.marker"\n'
+            'fi\n'
+            'echo 9.9.9\n',
+            encoding="ascii",
+        )
+        path.chmod(0o700)
+    return path
 
 
 class CliIsolationTests(unittest.TestCase):
@@ -433,8 +461,7 @@ class CliIsolationTests(unittest.TestCase):
             legacy = home / ".stepcode" / "auth.json"
             legacy.parent.mkdir(parents=True)
             legacy.write_text('{"step": {"type": "oauth", "access": "synthetic"}}', encoding="utf-8")
-            fake = temp / "fake_step.cmd"
-            fake.write_text(MIGRATION_FAKE_CLI, encoding="ascii")
+            fake = write_migration_cli(temp)
             marker = temp / "migrated.marker"
             captured: dict = {}
             real_run = subprocess.run
@@ -442,7 +469,15 @@ class CliIsolationTests(unittest.TestCase):
             def capture_run(cmd, **kwargs):
                 env = dict(kwargs.get("env") or {})
                 captured["env"] = env
-                captured["cwd"] = kwargs.get("cwd")
+                # Compare directories before cleanup: Windows TEMP can use an 8.3 alias.
+                root = Path(env["STEPCODE_STORAGE_ROOT_DIR"]).parent.parent.resolve(strict=True)
+                legacy_home = home.resolve(strict=True)
+                self.assertTrue(Path(kwargs["cwd"]).samefile(root))
+                for name in ("STEP_CODING_AGENT_DIR", "STEPCODE_CONFIG_PATH", "STEPCODE_AUTH_PATH",
+                             "STEPCODE_LEGACY_AUTH_PATH", "STEPCODE_STORAGE_ROOT_DIR", "STEP_CODING_AGENT_SESSION_DIR"):
+                    path = Path(env[name]).resolve()
+                    self.assertTrue(path.is_relative_to(root), name)
+                    self.assertFalse(path.is_relative_to(legacy_home), name)
                 captured["config_existed"] = Path(env["STEPCODE_CONFIG_PATH"]).exists()
                 return real_run(cmd, **kwargs)
 
@@ -476,12 +511,7 @@ class CliIsolationTests(unittest.TestCase):
             self.assertNotEqual(Path(env["STEPCODE_LEGACY_AUTH_PATH"]), legacy)
             self.assertNotEqual(Path(env["STEPCODE_STORAGE_ROOT_DIR"]), home / ".stepcode")
             self.assertNotEqual(Path(env["STEPCODE_AUTH_PATH"]), legacy)
-            for name in ("STEP_CODING_AGENT_DIR", "STEPCODE_CONFIG_PATH", "STEPCODE_AUTH_PATH",
-                         "STEPCODE_LEGACY_AUTH_PATH", "STEPCODE_STORAGE_ROOT_DIR", "STEP_CODING_AGENT_SESSION_DIR"):
-                path = Path(env[name])
-                self.assertFalse(str(path).lower().startswith(str(home).lower()), name)
             self.assertTrue(captured["config_existed"])
-            self.assertEqual(Path(captured["cwd"]), Path(env["STEPCODE_STORAGE_ROOT_DIR"]).parent.parent)
             self.assertFalse(Path(env["STEP_CODING_AGENT_DIR"]).exists())
             self.assertFalse(Path(env["STEPCODE_CONFIG_PATH"]).exists())
 
@@ -493,11 +523,11 @@ class CliIsolationTests(unittest.TestCase):
             legacy = home / ".stepcode" / "auth.json"
             legacy.parent.mkdir(parents=True)
             legacy.write_text('{"step": {"type": "oauth", "access": "synthetic"}}', encoding="utf-8")
-            fake = temp / "fake_step.cmd"
-            fake.write_text(MIGRATION_FAKE_CLI, encoding="ascii")
-            env = {"PATH": os.environ.get("PATH", ""), "USERPROFILE": str(home)}
+            fake = write_migration_cli(temp)
+            env = {"PATH": os.environ.get("PATH", ""), "USERPROFILE": str(home), "HOME": str(home)}
             result = subprocess.run([str(fake), "--version"], capture_output=True, text=True, env=env, timeout=30)
-            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "9.9.9")
             self.assertTrue((temp / "migrated.marker").exists())
 
     def test_cli_version_cleans_temp_dir_on_failure_nonzero_and_timeout(self):
@@ -527,8 +557,7 @@ class CliIsolationTests(unittest.TestCase):
             legacy = home / ".stepcode" / "auth.json"
             legacy.parent.mkdir(parents=True)
             legacy.write_text('{"step": {"type": "oauth", "access": "synthetic"}}', encoding="utf-8")
-            fake = temp / "fake_step.cmd"
-            fake.write_text(MIGRATION_FAKE_CLI, encoding="ascii")
+            fake = write_migration_cli(temp)
             product = temp / "product"
             env = {
                 "PATH": os.environ.get("PATH", ""),

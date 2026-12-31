@@ -116,12 +116,11 @@ class SessionRestoreModelTests(unittest.TestCase):
     def test_auto_session_stays_auto_even_with_upstream_response_models(self):
         for upstream in ("mock-step-5", "mock-flash"):
             with self.subTest(upstream=upstream):
-                path = self.session_dir / f"auto-{upstream}.jsonl"
-                path.unlink(missing_ok=True)
-                write_session(self.session_dir, path.name, f"s-auto-{upstream}", [
+                session_id = f"s-auto-{upstream}"
+                write_session(self.session_dir, f"auto-{upstream}.jsonl", session_id, [
                     model_change(AUTO_MODEL), assistant(upstream),
                 ], self.project)
-                choice = self.resolve()
+                choice = self.resolve(session=session_id)
                 self.assertEqual(choice.model, AUTO_MODEL)
                 self.assertEqual(choice.source, "model_change")
 
@@ -220,26 +219,29 @@ class SessionRestoreModelTests(unittest.TestCase):
         )
         for index, (base, successful, failed, expected) in enumerate(cases):
             with self.subTest(base=base):
-                path = self.session_dir / f"failed-{index}.jsonl"
-                write_session(self.session_dir, path.name, f"s-failed-{index}", [
+                # Keep mtimes tied: each subtest must resolve its own session.
+                session_id = f"s-failed-{index}"
+                write_session(self.session_dir, f"failed-{index}.jsonl", session_id, [
                     model_change(base),
                     assistant(successful, "stop"),
                     {"type": "message", "message": {"role": "user", "content": "next"}},
                     assistant(failed, "error", errorMessage="boom"),
-                ], self.project)
-                self.assertEqual(self.resolve().model, expected)
+                ], self.project, mtime=1_700_000_000)
+                choice = self.resolve(session=session_id)
+                self.assertEqual(choice.model, expected)
+                self.assertEqual(choice.source, "model_change")
 
     def test_non_successful_assistant_stop_reasons_do_not_override_previous_choice(self):
         for reason in ("error", "aborted", "pending", "length", "toolUse", "mystery"):
             with self.subTest(reason=reason):
-                path = self.session_dir / f"reason-{reason}.jsonl"
-                write_session(self.session_dir, path.name, f"s-reason-{reason}", [
+                session_id = f"s-reason-{reason}"
+                write_session(self.session_dir, f"reason-{reason}.jsonl", session_id, [
                     model_change(STEP5_MODEL),
                     assistant("mock-step-5", "stop"),
                     {"type": "message", "message": {"role": "user", "content": "next"}},
                     assistant("mock-flash", reason, errorMessage="boom" if reason == "error" else None),
                 ], self.project)
-                self.assertEqual(self.resolve().model, STEP5_MODEL)
+                self.assertEqual(self.resolve(session=session_id).model, STEP5_MODEL)
 
     def test_existing_preference_survives_later_failed_override(self):
         write_session(self.session_dir, "a.jsonl", "s-preference-failure", [
