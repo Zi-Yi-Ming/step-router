@@ -192,17 +192,21 @@ Both `openai` and `messages` profiles pass integration tests against the officia
 
 Step Code launcher (`sr`) verification levels:
 
-- Offline unit tests: 784 passed, 0 failures, 0 errors, 0 skips; separate B0 FakeProbe regression 43/43 passed.
-- Real Step Code CLI `0.1.3` + local Mock through the production launcher: 38 checks passed (21 CLI invocations, 17 mock requests) covering models, provider, automatic/override restore persistence, colliding project directories, `--session` validation, doctor isolation, tool loop, and no legacy credential migration.
-- Real Step Code CLI + official Router image + local Mock: passed 6 cases with 7 model POSTs, including real read-tool success, fixed Flash restore after the tool loop, auto restore, three-layer no-key Router reuse, configuration-mismatch rejection, and confirmed cleanup. The earlier no-key false positive is not used as evidence.
+- Offline unit and loopback tests cover configuration rendering, isolated CLI environments, CLI path/argument handling, controlled-mode capability checks, doctor checks, mocked Docker/HTTP, session/model persistence, and PowerShell wrappers.
+- Real Step Code CLI `0.1.3` + local Mock through the production launcher covers model/provider mapping, automatic/override restore persistence, colliding project directories, `--session` validation, doctor isolation, tool loop, and no legacy credential migration.
+- Real Step Code CLI + official Router image + local Mock covers successful read-tool execution, fixed Flash restoration after the tool loop, switching back to Auto and restoring it, no-key reuse of an existing Router, configuration-mismatch rejection, and confirmed cleanup.
+- Real Step Code CLI `0.1.3` + official Semantic Router v0.5.0 + real Step Plan (non-interactive `--print`, default reasoning effort) covers fixed Step 5 and fixed Flash, Auto → Step 5 and Auto → Flash, a real Flash read-tool call with tool-result follow-up, same-session `-c` restore, switching back to Auto, Auto preference restore with cross-model selection, and second-terminal no-key reuse. Partial real non-interactive Auto tool loops and cross-model continuity were also exercised: Auto T1 routed `flash-simple` → Flash read → `step5-tool-loop` → Step 5 follow-up; Auto T2 restored the same session for multiple tool calls and tool-loop follow-ups; Auto T3 restored the session, kept Auto routing, selected Flash after the previous Step 5 turn, and reused the Router without a key. This does not cover arbitrary tools or arbitrary cross-model histories. The real HTTPS upstream request body was not directly observed, and Router v0.5.0 still reports some Step Plan errors as a generic HTTP 400.
+- Single-run comparisons of lightweight code-reading and README-editing tasks across fixed Flash, fixed Step 5, and Auto are directional evidence only; they are not a production performance, cost, or quality guarantee.
 
-Not verified for this version: interactive TTY sessions, real Step Plan upstream, and real daily coding tasks. Historical Phase 5D-1C results remain separate prior evidence.
+Not verified for this version: interactive TTY sessions, long-running stability, broad complex real engineering tasks, arbitrary tool/cross-model history continuity, automatic reasoning-effort scheduling, cache-aware dynamic routing benefits, and cost, latency, or task-success benefits. Historical Phase 5D-1C results remain separate prior evidence.
 
 ## Limitations
 - Independent product; not an official StepFun service.
-- No cache-aware online routing or automatic reasoning-effort scheduling is implemented.
+- Auto and fixed Step 5 use adaptive thinking; fixed Flash keeps its default budget-based thinking request shape. `xhigh`/`max` effort mapping is advertised only by fixed Step 5. No automatic reasoning-effort scheduling or cache-aware online routing is implemented.
 - Synthetic evaluation labels do not measure real answer quality, task success, cost savings, or cache benefits.
-- `sr` disables Step Code's multi-agent workflow capability and does not inherit user-level MCP, Skills, extensions, or original sessions.
+- `sr` disables Step Code's multi-agent workflow capability and does not inherit original `~/.stepcode` MCP, Skills, extensions, or sessions. Normal mode still discovers shared `.agents`/`.claude` skills and project context files; `STEP_ROUTER_CONTROLLED_ENV=1` opts into disabling them, and both launch and `sr doctor` check the required CLI support before proceeding. Controlled mode redirects CLI child `HOME`/`USERPROFILE`/XDG/`APPDATA` directories into the product root and still honors explicit `--extension` paths; it is not a file-path sandbox, and `--tools` limits tool names, not paths.
 - `sr -r` restores history but falls back to automatic routing unless `--model` is given, because the native selector picks the session after launch.
 - A project accessed through a different path spelling (for example a moved/renamed directory or a junction) starts with its own per-project session directory.
-- Real-Docker re-verification of the Messages profile and Router lifecycle is pending after the launcher fixes in this round.
+- Official Semantic Router v0.5.0 does not decode some Step Plan error envelopes and may surface upstream errors as a generic HTTP 400.
+- Real Step Plan validation used non-interactive `--print` and default reasoning effort. Fixed Flash/Step 5 and Auto → Step 5/Flash calls, a Flash read-tool follow-up, and partial Auto tool loops/cross-model continuity passed; interactive TTY sessions, long-running stability, broad complex engineering tasks, and arbitrary tool/cross-model histories remain separate validation targets.
+- No evidence yet of reduced cost, latency, or improved task success from routing.

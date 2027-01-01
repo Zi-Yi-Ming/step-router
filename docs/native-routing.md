@@ -198,15 +198,14 @@ python scripts/integration_mock.py --profile messages
 
 The Docker integration uses the official v0.5.0 image, a local mock Step Plan backend, a unique container name, an owner label, dynamic ports, and temporary directories. It checks both response headers and the final request received by the mock backend. Both profiles pass this integration: OpenAI covers connectivity, 53 routing cases, tool loop, and streaming regressions; Messages covers dynamic routing, both explicit aliases, JSON/SSE, tool-error history, session affinity, and authentication propagation. The OpenAI A–G cache regression is a separate Python in-process mock run (28 requests); it does not traverse the Router container or Mock HTTP server and is not real Step Plan evidence.
 
-The Messages profile passes official-image integration with a local Mock upstream. Session-affinity preservation within the checked tool loop is not task-level Hold. Historical Phase 5D-1C real Step Plan/Step Code results remain separate prior evidence, not a pass for the current product version.
+The Messages profile passes official-image integration with a local Mock upstream. Session-affinity preservation within the checked tool loop is not task-level Hold. The current product version also completed non-interactive real Step Plan validation through the production `sr` launcher (fixed Step 5/Flash, Auto → Step 5/Flash, real Flash read-tool call with tool-result follow-up, same-session `-c` restore, Auto preference restore, second-terminal no-key reuse, and partial Auto tool loops/cross-model continuity: Auto T1 Flash→Step 5 tool loop, Auto T2 restored-session multiple tool calls, Auto T3 restored-session cross-model selection). Auto and fixed Step 5 use adaptive thinking; fixed Flash keeps its default budget-based thinking request shape; no automatic effort scheduling is implemented. The real HTTPS upstream request body was not directly observed, and Router v0.5.0 may surface Step Plan errors as a generic HTTP 400. Historical Phase 5D-1C results remain separate prior evidence.
 
 ## Not yet validated
 
-- real Step Plan responses;
-- real Coding Agent sessions;
-- real Step Code CLI calls;
-- resume stability;
-- routing quality or task success;
+- interactive TTY Coding Agent sessions;
+- long-running stability and complex real engineering tasks;
+- arbitrary tool coverage or arbitrary cross-model history continuity beyond the checked Auto T1/T2/T3 cases;
+- routing quality or task success across a task suite;
 - cache-aware online routing;
 - automatic reasoning-effort scheduling;
 - automatic `xhigh` / `max` safety on Flash;

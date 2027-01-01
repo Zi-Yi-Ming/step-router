@@ -84,13 +84,13 @@ The launcher registers one isolated Step Code provider, `step-router-local`, whi
 
 | `sr --model` | Router model | Display name | Notes |
 | --- | --- | --- | --- |
-| `auto` (default for new sessions) | `step-router` | Step Router Auto | Native rule routing; no `xhigh`/`max` effort advertised |
+| `auto` (default for new sessions) | `step-router` | Step Router Auto | Native rule routing; adaptive thinking; no `xhigh`/`max` effort advertised |
 | `step5` | `step-5-explicit` | Step 5 (Routed) | Fixed Step 5; adaptive thinking (`forceAdaptiveThinking`) and `xhigh`/`max` effort |
-| `flash` | `step-3.7-flash-explicit` | Step 3.7 Flash (Routed) | Fixed Flash |
+| `flash` | `step-3.7-flash-explicit` | Step 3.7 Flash (Routed) | Fixed Flash; default budget-based thinking (no `forceAdaptiveThinking`) |
 
 Provider settings: `api: anthropic-messages`, `baseUrl: http://127.0.0.1:8899/v1` (Step Code appends `/messages`), and a non-sensitive local placeholder key. The real Step Plan key is only given to the Router container.
 
-Conservative model declarations (not a measurement of upstream limits): `input: ["text"]`, `contextWindow: 128000`, `maxTokens: 16384` — Step Code's own defaults for custom providers. Anthropic compatibility flags: `supportsEagerToolInputStreaming=false`, `supportsLongCacheRetention=true`, `sendSessionAffinityHeaders=true`, `supportsCacheControlOnTools=true`, `supportsTemperature=false`.
+Conservative model declarations (not a measurement of upstream limits): `input: ["text"]`, `contextWindow: 128000`, `maxTokens: 16384` — Step Code's own defaults for custom providers. Anthropic compatibility flags: `supportsEagerToolInputStreaming=false`, `supportsLongCacheRetention=true`, `sendSessionAffinityHeaders=true`, `supportsCacheControlOnTools=true`, `supportsTemperature=false`. `forceAdaptiveThinking=true` is set for Auto and fixed Step 5; fixed Flash keeps the default budget-based thinking request shape. `xhigh`/`max` mapping is advertised only by fixed Step 5, and no automatic reasoning-effort scheduling is implemented.
 
 ## Isolated configuration
 
@@ -116,9 +116,9 @@ The launcher manages only the `providers` section of `step-router.config.json` (
 
 Conflict handling: invalid JSON, a non-object document, or extra providers in `providers` are reported with a repair hint; the file is never silently overwritten.
 
-Not modified: `~/.stepcode/models.json`, `~/.stepcode/config.toml`, `~/.stepcode/auth.json`, `~/.stepcode/agent/`, existing sessions, MCP, Skills, extensions, and the current project's existing `.stepcode/` configuration. Project-level context and project rules still work.
+Not modified: `~/.stepcode/models.json`, `~/.stepcode/config.toml`, `~/.stepcode/auth.json`, `~/.stepcode/agent/`, existing sessions, MCP, Skills, extensions, and the current project's existing `.stepcode/` configuration. Project-level context and project rules still work. In normal mode, the CLI can still discover shared skills from `~/.agents/skills` and `~/.claude/skills` (including ancestor directories of the project) and project `AGENTS.md`/`CLAUDE.md` context files; these are not part of the isolated Step Code storage.
 
-Trade-offs: user-level MCP servers, Skills, extensions, and historical sessions from the original Step Code are not inherited. They can be added inside the isolated environment if desired.
+Trade-offs: user-level MCP servers, Skills, extensions, and historical sessions from the original `~/.stepcode` storage are not inherited. Shared skill directories (`.agents/skills`, `.claude/skills`) and project context files are still discovered in normal mode; use the controlled environment below when a run must disable them. They can be added inside the isolated environment if desired.
 
 ### CLI behaviors handled by the launcher
 
@@ -127,6 +127,7 @@ Verified against the installed CLI (version `0.1.3`):
 - Every CLI child process (normal launch, `doctor` version probe, model discovery) is built by one shared environment builder: all inherited `STEP_*`, `STEPCODE_*`, `STEPTHESIS_*`, `STEPFUN_*`, `STEPCLI_*` and `AI_AGENT` variables are removed, then the isolated values are set. Normal development variables (`PATH`, proxies, Git, Python, Node.js) are preserved.
 - `STEPCODE_CONFIG_PATH` supplies the provider and also satisfies the blank interactive login gate (the provider carries a literal non-sensitive placeholder key), so `sr` never opens the Step Code login screen and never uses the original account.
 - `STEPCODE_AUTH_PATH`, `STEPCODE_LEGACY_AUTH_PATH` and `STEPCODE_STORAGE_ROOT_DIR` point inside the product root. Without them, the CLI's legacy credential migration would copy `~/.stepcode/auth.json` into the isolated store, and plugin/marketplace discovery would read `~/.stepcode`. With them, no user credential, plugin, or marketplace is read or copied. The `doctor` version probe runs in its own temporary namespace with the same isolation and is removed afterwards.
+- `STEP_ROUTER_CONTROLLED_ENV=1` opts into a controlled environment for isolated runs (normal mode is unchanged). Both the launcher and `sr doctor` probe the installed CLI `--help` for exact option names `--no-skills`, `--no-extensions`, `--no-prompt-templates`, and `--no-context-files`; if any is missing or the probe fails, launch/doctor refuse or fail instead of falling back. For the CLI child only, it adds those flags and redirects `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `APPDATA`, and `LOCALAPPDATA` (plus `HOMEDRIVE`/`HOMEPATH` on Windows) into `<product root>/step-code/controlled-home`. Explicit `--extension <path>` still loads under `--no-extensions` (for example an acceptance-only tool guard). This mode disables shared skill discovery and project context files; it does not by itself restrict file paths used by allowed tools (`--tools` limits tool names only). A path-level pre-execution guard must be supplied separately when required.
 - `STEPCODE_DISABLE_TELEMETRY=1`, `STEPCODE_DISABLE_UPDATE_CHECK=1`, `STEPCODE_DISABLE_TUI_UPDATE_CHECK=1`, and `STEPCODE_DISABLE_PI_SERVICES=1` keep startup offline.
 - `STEP_DISABLE_WORKFLOW=1` disables the native multi-agent workflow capability in the isolated environment. The CLI otherwise appends a `<system-reminder>` user message describing that capability after every prompt; Semantic Router's keyword signal evaluates the last user message, so automatic routing would fall back to `step-5-default` instead of routing the user's request. With the workflow capability disabled, the user prompt stays the last user message and the existing Router recipe works unchanged. `/ultracode` and the `workflow` tool are therefore unavailable under `sr`; the original `step` is unaffected.
 - Loopback HTTP readiness and `doctor` checks never use inherited HTTP proxies and do not follow redirects. Docker CLI subprocesses do not inherit `STEP_*`/`STEPCODE_*` variables; only `docker run` receives `STEP_PLAN_API_KEY` by name.
@@ -178,18 +179,20 @@ The original `~/.stepcode` directory is never touched by any of these steps.
 
 | Level | Status |
 | --- | --- |
-| Offline unit tests (`unittest`, temporary product root, fake CLI, mocked Docker/HTTP, real PowerShell 5.1/7 script execution) | 784 tests passed, 0 failures, 0 errors, 0 skips; separate B0 FakeProbe regression 43/43 passed |
-| Real Step Code CLI `0.1.3` + local loopback Mock through the production launcher (temporary product home, synthetic HOME with legacy auth fixture, synthetic projects, dummy/no key, simulated upstream response models) | Executed: 38 checks passed, 21 CLI invocations, 17 mock requests; models, provider, auto/explicit/override restore, colliding project directories, `--session` validation, doctor isolation, tool loop, no legacy credential migration |
-| Real Step Code CLI + official Semantic Router v0.5.0 image + local Mock | Passed: 6 cases, 7 model POSTs, real read-tool success, fixed Flash restore after the tool loop, auto restore after switching back, three-layer no-key Router reuse, configuration-mismatch negative control, and confirmed cleanup |
+| Offline unit and loopback tests (`unittest`, temporary product root, fake CLI, mocked Docker/HTTP, PowerShell 5.1/7 script execution) | Covers configuration rendering, isolated CLI environments, CLI path/argument handling, controlled-mode capability checks, doctor checks, mocked Docker/HTTP, session/model persistence, and wrapper scripts |
+| Real Step Code CLI `0.1.3` + local loopback Mock through the production launcher (temporary product home, synthetic HOME with legacy auth fixture, synthetic projects, dummy/no key, simulated upstream response models) | Executed: models, provider, auto/explicit/override restore, colliding project directories, `--session` validation, doctor isolation, tool loop, no legacy credential migration |
+| Real Step Code CLI + official Semantic Router v0.5.0 image + local Mock | Passed: real read-tool success, fixed Flash restore after the tool loop, auto restore after switching back, three-layer no-key Router reuse, configuration-mismatch negative control, and confirmed cleanup |
+| Real Step Code CLI `0.1.3` + official Semantic Router v0.5.0 image + real Step Plan (non-interactive `--print`, default reasoning effort) | Executed: fixed Step 5 and fixed Flash; Auto → Step 5 and Auto → Flash; real Flash read-tool call with tool-result follow-up; same-session `-c` restore after the tool loop; switch back to Auto; Auto preference restore with cross-model selection; second-terminal no-key reuse of an existing Router; partial Auto tool loops/cross-model continuity (Auto T1 Flash→Step 5 tool loop, Auto T2 restored-session multiple tool calls, Auto T3 restored-session cross-model selection). The real HTTPS upstream body was not directly observed; Router v0.5.0 may surface Step Plan errors as a generic HTTP 400 |
+| Lightweight code-reading and README-editing comparisons (fixed Flash, fixed Step 5, Auto; non-interactive `--print`) | Single-run directional evidence only; not a production quality, cost, or latency guarantee |
 | Acceptance orchestration (`scripts/acceptance_step_code.py`) | The direct-Mock entry remains historical evidence. The official-image matrix used isolated temporary orchestration around the production `sr` entry, real CLI, pinned image, dynamic Mock, shared deadline, and identity-bound cleanup |
 | Interactive TTY session (real terminal UI) | Not executed; only `--print` mode and direct Messages requests were exercised |
-| Real Step Plan upstream | Not executed (no real model requests) |
-| Real daily coding tasks | Not executed |
+| Real daily coding tasks | Broad complex daily coding tasks not executed; only partial lightweight tasks above |
+| Long-running stability, cost, latency, and task-success benefits | Not validated; no claim of savings or quality improvement is made |
 
-The real-CLI integration runs with `STEP_PLAN_BASE_URL` pointing at `host.docker.internal:<mock port>` and a `validation-only` dummy key, or directly at the loopback mock through `STEP_ROUTER_CODE_ENDPOINT`. It never contacts Step Plan.
+The local-Mock integration runs with `STEP_PLAN_BASE_URL` pointing at `host.docker.internal:<mock port>` and a `validation-only` dummy key, or directly at the loopback mock through `STEP_ROUTER_CODE_ENDPOINT`. It never contacts Step Plan.
 
 ### Official Router acceptance boundaries
 
-The official-image run used the production `sr` entry, installed Step Code CLI `0.1.3`, the pinned v0.5.0 image, a dynamic loopback Mock, a temporary product home, and identity-bound cleanup. It did not contact real Step Plan.
+The official-image + local Mock run used the production `sr` entry, installed Step Code CLI `0.1.3`, the pinned v0.5.0 image, a dynamic loopback Mock, a temporary product home, and identity-bound cleanup. It did not contact real Step Plan. The separate real Step Plan run used the same production entry, CLI, pinned image, a temporary product home, the real endpoint, non-interactive `--print`, default reasoning effort, and identity-bound cleanup; it did not directly observe real HTTPS request bodies. Partial real non-interactive Auto tool loops and cross-model continuity were exercised (Auto T1/T2/T3), but arbitrary tools or arbitrary cross-model histories remain unverified. Auto and fixed Step 5 use adaptive thinking while fixed Flash keeps its default budget-based thinking request shape; no automatic reasoning-effort scheduling is implemented.
 
-The no-key case proves that a second terminal without `STEP_PLAN_API_KEY` can reuse an already running compatible Router that retained the first terminal's synthetic upstream credential. It does not claim that Router needs no upstream credential.
+The no-key cases prove that a second terminal without `STEP_PLAN_API_KEY` can reuse an already running compatible Router that retained the first terminal's upstream credential (synthetic in the Mock run, real in the Step Plan run). They do not claim that Router needs no upstream credential.

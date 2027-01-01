@@ -62,7 +62,7 @@ The Key is passed by environment-variable name. The runtime config contains only
 
 The explicit aliases `step-5-explicit` and `step-3.7-flash-explicit` reuse those static recipes. Semantic Router v0.5.0 rejects an entrypoint whose name equals a configured backend model or provider model ID, so the raw provider IDs `step-5` and `step-3.7-flash` are not published as entrypoints.
 
-Automatic `step-router` routing supports client `reasoning_effort` values `low`, `medium`, and `high`; use `step-5-explicit` for `xhigh` or `max`. The router does not clamp or rewrite the value. Native routing is mock-validated only; real Step Plan responses, Coding Agent sessions, cache-aware online routing, and automatic effort scheduling remain unverified.
+Automatic `step-router` routing supports client `reasoning_effort` values `low`, `medium`, and `high`; use `step-5-explicit` for `xhigh` or `max`. The router does not clamp or rewrite the value. Auto and fixed Step 5 use adaptive thinking; fixed Flash keeps its default budget-based thinking request shape, and no automatic reasoning-effort scheduling is implemented. Native routing is mock-validated for the rule matrix; non-interactive real Step Plan validation has covered fixed Step 5/Flash, Auto → Step 5/Flash, a real Flash tool call with follow-up, same-session restore, and partial Auto tool loops/cross-model continuity (Auto T1/T2/T3). The real HTTPS upstream request body was not directly observed. Cache-aware online routing, interactive TTY sessions, and task-level quality or benefit claims remain unverified.
 
 ## Canonical cache record
 
