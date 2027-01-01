@@ -57,6 +57,13 @@ ANTHROPIC_COMPAT = {
 PRODUCT_HOME_ENV = "STEP_ROUTER_HOME"
 ENDPOINT_ENV = "STEP_ROUTER_CODE_ENDPOINT"
 STEP_CLI_ENV = "STEP_ROUTER_STEP_CLI"
+CONTROLLED_ENV_ENV = "STEP_ROUTER_CONTROLLED_ENV"
+CONTROLLED_ISOLATION_FLAGS = (
+    "--no-skills",
+    "--no-extensions",
+    "--no-prompt-templates",
+    "--no-context-files",
+)
 ROOT = Path(__file__).resolve().parents[1]
 
 # Inherited Step-specific variables that could redirect the CLI to another
@@ -69,6 +76,10 @@ PROBE_ENDPOINT = "http://127.0.0.1:8899/v1"
 
 def is_cli_env_name(name: str) -> bool:
     return name.startswith(CLI_ENV_PREFIXES)
+
+
+def controlled_env_enabled(env: Mapping[str, str]) -> bool:
+    return env.get(CONTROLLED_ENV_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 class ConfigError(RuntimeError):
@@ -215,7 +226,9 @@ def _model_entry(model_id: str, *, adaptive_thinking: bool = False, extended_eff
 
 def model_entries() -> list[dict]:
     return [
-        _model_entry(AUTO_MODEL),
+        # Auto can route to either upstream model. Adaptive thinking is the
+        # request shape Step 5 accepts; extended effort stays Step 5-only.
+        _model_entry(AUTO_MODEL, adaptive_thinking=True),
         _model_entry(STEP5_MODEL, adaptive_thinking=True, extended_effort=True),
         _model_entry(FLASH_MODEL),
     ]
@@ -300,6 +313,7 @@ def build_cli_env(
     paths: ProductPaths,
     *,
     session_dir: Path | None = None,
+    controlled_env: bool = False,
 ) -> dict[str, str]:
     """Build the only environment used for Step Code CLI child processes."""
     env = {key: value for key, value in base_env.items() if not is_cli_env_name(key)}
@@ -325,6 +339,24 @@ def build_cli_env(
     env["STEP_DISABLE_WORKFLOW"] = "1"
     if session_dir is not None:
         env["STEP_CODING_AGENT_SESSION_DIR"] = str(Path(session_dir).resolve())
+    if controlled_env:
+        controlled_home = (paths.step_code_root / "controlled-home").resolve()
+        home_dirs = {
+            "HOME": controlled_home,
+            "USERPROFILE": controlled_home,
+            "XDG_CONFIG_HOME": controlled_home / ".config",
+            "XDG_DATA_HOME": controlled_home / ".local" / "share",
+            "XDG_CACHE_HOME": controlled_home / ".cache",
+            "APPDATA": controlled_home / "AppData" / "Roaming",
+            "LOCALAPPDATA": controlled_home / "AppData" / "Local",
+        }
+        for name, directory in home_dirs.items():
+            directory.mkdir(parents=True, exist_ok=True)
+            env[name] = str(directory)
+        if os.name == "nt":
+            drive, tail = os.path.splitdrive(str(controlled_home))
+            env["HOMEDRIVE"] = drive
+            env["HOMEPATH"] = tail
     for name in ("NO_PROXY", "no_proxy"):
         parts = [part.strip() for part in env.get(name, "").split(",") if part.strip()]
         for host in ("127.0.0.1", "localhost", "::1"):
@@ -334,23 +366,53 @@ def build_cli_env(
     return env
 
 
+def _absolute_existing_file(raw: str, base: Path) -> str | None:
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = base / path
+    candidate = Path(os.path.abspath(os.path.normpath(str(path))))
+    try:
+        return str(candidate) if candidate.is_file() else None
+    except OSError:
+        return None
+
+
+def _which_absolute(name: str, env: Mapping[str, str], cwd: Path) -> str | None:
+    found = shutil.which(name, path=env.get("PATH"))
+    return _absolute_existing_file(found, cwd) if found else None
+
+
 def find_step_cli(env: Mapping[str, str]) -> str | None:
     override = env.get(STEP_CLI_ENV, "").strip()
+    cwd = Path.cwd()
     if override:
-        return override if Path(override).exists() else None
-    found = shutil.which("step", path=env.get("PATH"))
+        has_separator = any(separator in override for separator in (os.sep, "/", "\\")) or Path(override).is_absolute()
+        if has_separator:
+            return _absolute_existing_file(override, cwd)
+        return _which_absolute(override, env, cwd)
+    found = _which_absolute("step", env, cwd)
     if found:
         return found
-    home = Path(env.get("USERPROFILE") or env.get("HOME") or Path.home())
-    candidates = [
-        home / ".stepcode" / "bin" / "step.exe",
-        home / ".stepcode" / "bin" / "step",
-    ]
-    return next((str(path) for path in candidates if path.exists()), None)
+    home = Path(env.get("USERPROFILE") or env.get("HOME") or str(Path.home())).expanduser()
+    if not home.is_absolute():
+        home = cwd / home
+    for candidate in (home / ".stepcode" / "bin" / "step.exe", home / ".stepcode" / "bin" / "step"):
+        resolved = _absolute_existing_file(str(candidate), cwd)
+        if resolved:
+            return resolved
+    return None
+
+
+def _stable_cli_path(cli_path: str) -> str:
+    path = Path(cli_path).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    return os.path.abspath(os.path.normpath(str(path)))
 
 
 def cli_version(cli_path: str, env: Mapping[str, str]) -> str | None:
     """Read ``step --version`` in a fully isolated temporary namespace."""
+    cli_path = _stable_cli_path(cli_path)
     with tempfile.TemporaryDirectory(prefix="step-router-cli-", ignore_cleanup_errors=True) as tmp:
         temp_root = Path(tmp)
         temp_paths = product_paths(temp_root / "home")
@@ -378,6 +440,37 @@ def cli_version(cli_path: str, env: Mapping[str, str]) -> str | None:
     return None
 
 
+def verify_controlled_cli_support(cli_path: str, env: Mapping[str, str]) -> tuple[bool, list[str]]:
+    """Require the installed CLI to support every controlled-isolation flag."""
+    cli_path = _stable_cli_path(cli_path)
+    with tempfile.TemporaryDirectory(prefix="step-router-controlled-probe-", ignore_cleanup_errors=True) as tmp:
+        temp_root = Path(tmp)
+        temp_paths = product_paths(temp_root / "home")
+        temp_paths.step_code_root.mkdir(parents=True, exist_ok=True)
+        temp_paths.agent_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            ensure_config(temp_paths, PROBE_ENDPOINT)
+        except (ConfigError, OSError):
+            return False, []
+        probe_env = build_cli_env(
+            env, temp_paths, session_dir=temp_paths.sessions_dir, controlled_env=True,
+        )
+        try:
+            result = subprocess.run(
+                [cli_path, "--help"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", env=probe_env,
+                cwd=str(temp_root), timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False, []
+    stdout = result.stdout or ""
+    if result.returncode != 0 or not stdout.strip():
+        return False, []
+    options = set(re.findall(r"(?<![\w-])(--[A-Za-z0-9][A-Za-z0-9-]*)(?![\w=-])", stdout))
+    missing = [flag for flag in CONTROLLED_ISOLATION_FLAGS if flag not in options]
+    return not missing, missing
+
+
 def build_cli_args(
     *,
     model: str | None = None,
@@ -385,6 +478,7 @@ def build_cli_args(
     resume: bool = False,
     session: str | None = None,
     passthrough: Sequence[str] = (),
+    controlled_env: bool = False,
 ) -> list[str]:
     args: list[str] = []
     if model is not None:
@@ -393,6 +487,8 @@ def build_cli_args(
         args.append("--continue")
     if session is not None:
         args.extend(["--session", session])
+    if controlled_env:
+        args.extend(CONTROLLED_ISOLATION_FLAGS)
     args.extend(passthrough)
     if resume:
         # Keep --resume last so a following positional message cannot be
@@ -402,6 +498,7 @@ def build_cli_args(
 
 
 def run_step_cli(cli_path: str, args: Sequence[str], env: Mapping[str, str], cwd: Path) -> int:
+    cli_path = _stable_cli_path(cli_path)
     command = [cli_path, *args]
     try:
         process = subprocess.Popen(command, cwd=str(cwd), env=dict(env))

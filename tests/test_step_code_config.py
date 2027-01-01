@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from step_router.step_code import (
     PROVIDER_ID,
     STEP5_MODEL,
     ConfigError,
+    build_cli_args,
     build_cli_env,
     build_provider_config,
     config_status,
@@ -64,12 +66,28 @@ class IsolatedConfigTests(unittest.TestCase):
                 self.assertIs(compat["supportsCacheControlOnTools"], True)
                 self.assertIs(compat["supportsTemperature"], False)
             self.assertEqual(models[STEP5_MODEL]["compat"]["forceAdaptiveThinking"], True)
-            self.assertNotIn("forceAdaptiveThinking", models[AUTO_MODEL]["compat"])
+            self.assertEqual(models[AUTO_MODEL]["compat"]["forceAdaptiveThinking"], True)
             self.assertNotIn("forceAdaptiveThinking", models[FLASH_MODEL]["compat"])
             self.assertEqual(models[STEP5_MODEL]["thinkingLevelMap"], {"xhigh": "xhigh", "max": "max"})
             self.assertNotIn("thinkingLevelMap", models[AUTO_MODEL])
             self.assertNotIn("thinkingLevelMap", models[FLASH_MODEL])
             self.assertNotIn(SECRET, paths.config_path.read_text(encoding="utf-8"))
+
+    def test_auto_uses_adaptive_thinking_without_step5_extended_effort(self):
+        entries = {entry["id"]: entry for entry in model_entries()}
+        auto = entries[AUTO_MODEL]
+        step5 = entries[STEP5_MODEL]
+        flash = entries[FLASH_MODEL]
+        self.assertIs(auto["compat"]["forceAdaptiveThinking"], True)
+        self.assertIs(step5["compat"]["forceAdaptiveThinking"], True)
+        self.assertNotIn("forceAdaptiveThinking", flash["compat"])
+        self.assertNotIn("thinkingLevelMap", auto)
+        self.assertNotIn("thinkingLevelMap", flash)
+        self.assertEqual(step5["thinkingLevelMap"], {"xhigh": "xhigh", "max": "max"})
+        for model in (auto, flash):
+            self.assertIs(model["reasoning"], True)
+            self.assertIs(model["compat"]["supportsTemperature"], False)
+            self.assertIs(model["compat"]["supportsCacheControlOnTools"], True)
 
     def test_second_run_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -103,6 +121,90 @@ class IsolatedConfigTests(unittest.TestCase):
             self.assertEqual(updated["feedback"], {"enabled": False})
             self.assertEqual(updated["userNote"], "keep me")
             self.assertEqual(updated["providers"][PROVIDER_ID]["baseUrl"], "http://127.0.0.1:8899/v1")
+
+    def test_existing_auto_provider_upgrades_adaptive_thinking_preserving_user_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = paths_for(Path(tmp) / "home")
+            paths.step_code_root.mkdir(parents=True)
+            endpoint = "http://127.0.0.1:8899/v1"
+            base_compat = {
+                "supportsEagerToolInputStreaming": False,
+                "supportsLongCacheRetention": True,
+                "sendSessionAffinityHeaders": True,
+                "supportsCacheControlOnTools": True,
+                "supportsTemperature": False,
+            }
+
+            def legacy_entry(model_id: str, name: str, *, adaptive: bool = False, extended: bool = False) -> dict:
+                compat = dict(base_compat)
+                if adaptive:
+                    compat["forceAdaptiveThinking"] = True
+                entry = {
+                    "id": model_id,
+                    "model": model_id,
+                    "name": name,
+                    "reasoning": True,
+                    "input": ["text"],
+                    "contextWindow": 128000,
+                    "maxTokens": 16384,
+                    "compat": compat,
+                }
+                if extended:
+                    entry["thinkingLevelMap"] = {"xhigh": "xhigh", "max": "max"}
+                return entry
+
+            legacy_document = {
+                "providers": {
+                    PROVIDER_ID: {
+                        "name": "Step Router Local",
+                        "api": "anthropic-messages",
+                        "baseUrl": endpoint,
+                        "apiKey": PLACEHOLDER_API_KEY,
+                        "models": [
+                            legacy_entry(AUTO_MODEL, "Step Router Auto"),
+                            legacy_entry(STEP5_MODEL, "Step 5 (Routed)", adaptive=True, extended=True),
+                            legacy_entry(FLASH_MODEL, "Step 3.7 Flash (Routed)"),
+                        ],
+                    }
+                },
+                "activeModel": STEP5_MODEL,
+                "defaultProvider": PROVIDER_ID,
+                "defaultModel": AUTO_MODEL,
+                "theme": "dark",
+                "tools": {"approval": {"preset": "auto", "mode": "auto"}},
+                "feedback": {"enabled": False},
+                "customNonManaged": {"keep": ["this", 1, True]},
+            }
+            paths.config_path.write_text(json.dumps(legacy_document, indent=2), encoding="utf-8")
+
+            self.assertEqual(config_status(paths, endpoint).kind, "outdated")
+            self.assertTrue(ensure_config(paths, endpoint))
+            upgraded = json.loads(paths.config_path.read_text(encoding="utf-8"))
+            self.assertEqual(list(upgraded["providers"]), [PROVIDER_ID])
+            provider = upgraded["providers"][PROVIDER_ID]
+            models = {model["id"]: model for model in provider["models"]}
+            self.assertEqual(set(models), {AUTO_MODEL, STEP5_MODEL, FLASH_MODEL})
+            self.assertIs(models[AUTO_MODEL]["compat"]["forceAdaptiveThinking"], True)
+            self.assertNotIn("thinkingLevelMap", models[AUTO_MODEL])
+            self.assertIs(models[STEP5_MODEL]["compat"]["forceAdaptiveThinking"], True)
+            self.assertEqual(models[STEP5_MODEL]["thinkingLevelMap"], {"xhigh": "xhigh", "max": "max"})
+            self.assertNotIn("forceAdaptiveThinking", models[FLASH_MODEL]["compat"])
+            self.assertNotIn("thinkingLevelMap", models[FLASH_MODEL])
+            self.assertEqual(provider["baseUrl"], endpoint)
+            self.assertEqual(provider["apiKey"], PLACEHOLDER_API_KEY)
+            for key in (
+                "activeModel", "defaultProvider", "defaultModel", "theme",
+                "tools", "feedback", "customNonManaged",
+            ):
+                self.assertEqual(upgraded[key], legacy_document[key], key)
+            self.assertNotIn(SECRET, paths.config_path.read_text(encoding="utf-8"))
+            self.assertEqual(config_status(paths, endpoint).kind, "ok")
+
+            before = paths.config_path.read_bytes()
+            mtime = paths.config_path.stat().st_mtime_ns
+            self.assertFalse(ensure_config(paths, endpoint))
+            self.assertEqual(paths.config_path.read_bytes(), before)
+            self.assertEqual(paths.config_path.stat().st_mtime_ns, mtime)
 
     def test_endpoint_change_updates_only_managed_provider(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -330,6 +432,107 @@ class CliEnvironmentTests(unittest.TestCase):
                 self.assertIn(host, no_proxy)
             self.assertEqual(env["no_proxy"], env["NO_PROXY"])
             self.assertNotIn(SECRET, json.dumps(env))
+
+    def test_controlled_env_isolates_child_home_and_flags_without_mutating_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = paths_for(Path(tmp) / "home")
+            original_home = str(Path(tmp) / "user-home")
+            base_env = {
+                "HOME": original_home,
+                "USERPROFILE": original_home,
+                "XDG_CONFIG_HOME": str(Path(tmp) / "user-config"),
+                "XDG_DATA_HOME": str(Path(tmp) / "user-data"),
+                "XDG_CACHE_HOME": str(Path(tmp) / "user-cache"),
+                "APPDATA": str(Path(tmp) / "user-appdata"),
+                "LOCALAPPDATA": str(Path(tmp) / "user-localappdata"),
+                "PATH": os.environ.get("PATH", ""),
+                "STEP_PLAN_API_KEY": SECRET,
+                "STEP_ROUTER_CONTROLLED_ENV": "1",
+            }
+            before = dict(base_env)
+
+            normal_env = build_cli_env(base_env, paths)
+            self.assertEqual(normal_env["HOME"], original_home)
+            self.assertEqual(normal_env["USERPROFILE"], original_home)
+            self.assertEqual(
+                build_cli_args(passthrough=("--extension", "guard.js")),
+                ["--extension", "guard.js"],
+            )
+
+            controlled_env = build_cli_env(base_env, paths, controlled_env=True)
+            controlled_home = (paths.step_code_root / "controlled-home").resolve()
+            self.assertEqual(Path(controlled_env["HOME"]), controlled_home)
+            self.assertEqual(Path(controlled_env["USERPROFILE"]), controlled_home)
+            for name, suffix in (
+                ("XDG_CONFIG_HOME", ".config"),
+                ("XDG_DATA_HOME", ".local/share"),
+                ("XDG_CACHE_HOME", ".cache"),
+                ("APPDATA", "AppData/Roaming"),
+                ("LOCALAPPDATA", "AppData/Local"),
+            ):
+                self.assertEqual(Path(controlled_env[name]), controlled_home / suffix)
+                self.assertTrue(Path(controlled_env[name]).is_dir())
+            self.assertEqual(Path(controlled_env["STEPCODE_CONFIG_PATH"]), paths.config_path.resolve())
+            self.assertEqual(Path(controlled_env["STEPCODE_STORAGE_ROOT_DIR"]), paths.step_code_root.resolve())
+            self.assertNotIn(SECRET, json.dumps(controlled_env))
+            self.assertEqual(base_env, before)
+
+            controlled_args = build_cli_args(
+                model=AUTO_MODEL,
+                session="session-one",
+                passthrough=("--extension", "guard.js", "--print", "hi"),
+                controlled_env=True,
+            )
+            self.assertEqual(
+                controlled_args,
+                [
+                    "--model", AUTO_MODEL, "--session", "session-one",
+                    "--no-skills", "--no-extensions", "--no-prompt-templates", "--no-context-files",
+                    "--extension", "guard.js", "--print", "hi",
+                ],
+            )
+
+    def test_controlled_env_requires_cli_flag_support(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = paths_for(Path(tmp) / "home")
+            ensure_config(paths, "http://127.0.0.1:8899/v1")
+            with patch.object(
+                step_code.subprocess, "run",
+                return_value=subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout="--no-skills --no-extensions", stderr="",
+                ),
+            ):
+                ok, missing = step_code.verify_controlled_cli_support("step", {})
+            self.assertFalse(ok)
+            self.assertEqual(missing, ["--no-prompt-templates", "--no-context-files"])
+
+            with patch.object(
+                step_code.subprocess, "run",
+                return_value=subprocess.CompletedProcess(
+                    args=[], returncode=0,
+                    stdout="--no-skills --no-extensions --no-prompt-templates --no-context-files",
+                    stderr="",
+                ),
+            ):
+                ok, missing = step_code.verify_controlled_cli_support("step", {})
+            self.assertTrue(ok)
+            self.assertEqual(missing, [])
+
+    def test_launcher_refuses_controlled_mode_when_cli_lacks_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base_env = {
+                "STEP_ROUTER_CONTROLLED_ENV": "1",
+                "STEP_ROUTER_HOME": str(Path(tmp) / "home"),
+                "PATH": os.environ.get("PATH", ""),
+            }
+            with patch.object(step_code, "find_step_cli", return_value="step"), \
+                    patch.object(step_code, "verify_controlled_cli_support", return_value=(False, ["--no-skills"])), \
+                    patch.object(step_code, "run_step_cli") as run_cli:
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    code = launcher.run_launch(launcher.parse_args(["--print", "hi"]), base_env)
+            self.assertEqual(code, launcher.EXIT_ERROR)
+            self.assertIn("refusing to launch without isolation", stderr.getvalue())
+            run_cli.assert_not_called()
 
     def test_legacy_step_code_auth_is_never_migrated(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -615,6 +818,293 @@ class CliIsolationTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+
+def render_posix_help_cli(help_text: str, *, version: str = "0.1.3") -> str:
+    return (
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then\n'
+        f"  printf '%s\\n' {shlex.quote(version)} || exit 1\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$1" = "--help" ]; then\n'
+        f"  printf '%s' {shlex.quote(help_text)} || exit 1\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+
+
+def write_help_cli(directory: Path, help_text: str, *, version: str = "0.1.3") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        path = directory / "step.cmd"
+        lines = ["@echo off", 'if "%~1"=="--version" (', f"echo {version}", "exit /b 0", ")"]
+        lines += ['if "%~1"=="--help" (']
+        for line in help_text.splitlines() or [""]:
+            lines.append(f"echo {line}")
+        lines += ["exit /b 0", ")", "exit /b 0"]
+        path.write_text("\r\n".join(lines) + "\r\n", encoding="ascii", errors="replace")
+    else:
+        path = directory / "step"
+        path.write_text(render_posix_help_cli(help_text, version=version), encoding="utf-8", newline="\n")
+        path.chmod(0o700)
+    return path
+
+
+FULL_CONTROLLED_HELP = (
+    "Options:\n"
+    "  --model PATTERN                Model pattern or ID\n"
+    "  --no-skills, -ns               Disable skills discovery and loading\n"
+    "  --no-extensions, -ne           Disable extension discovery\n"
+    "  --no-prompt-templates, -np     Disable prompt template discovery\n"
+    "  --no-context-files, -nc        Disable AGENTS.md and CLAUDE.md discovery\n"
+)
+
+
+class CliPathAndFlagTests(unittest.TestCase):
+    def test_p01_relative_override_resolves_to_stable_absolute_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            fake = write_help_cli(project / "tools", FULL_CONTROLLED_HELP)
+            relative = "./" + Path(os.path.relpath(fake, project)).as_posix()
+            with contextlib.chdir(project):
+                found = step_code.find_step_cli({"PATH": "", "STEP_ROUTER_STEP_CLI": relative})
+            self.assertIsNotNone(found)
+            self.assertTrue(Path(found).is_absolute())
+            self.assertTrue(Path(found).samefile(fake))
+
+    def test_p02_absolute_override_remains_usable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = write_help_cli(Path(tmp) / "tools", FULL_CONTROLLED_HELP)
+            found = step_code.find_step_cli({"PATH": "", "STEP_ROUTER_STEP_CLI": str(fake)})
+            self.assertTrue(Path(found).is_absolute())
+            self.assertTrue(Path(found).samefile(fake))
+
+    def test_p03_missing_override_does_not_fall_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            fallback = write_help_cli(home / ".stepcode" / "bin", FULL_CONTROLLED_HELP)
+            bin_dir = root / "bin"
+            write_help_cli(bin_dir, FULL_CONTROLLED_HELP)
+            env = {
+                "PATH": str(bin_dir),
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "STEP_ROUTER_STEP_CLI": str(root / "missing-step"),
+            }
+            self.assertIsNone(step_code.find_step_cli(env))
+            self.assertTrue(fallback.exists())
+
+    def test_p04_relative_which_result_is_fixed_before_probe_cwd_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            fake = write_help_cli(project / "tools", FULL_CONTROLLED_HELP)
+            relative = Path(os.path.relpath(fake, project)).as_posix()
+            with contextlib.chdir(project), patch.object(step_code.shutil, "which", return_value=relative):
+                found = step_code.find_step_cli({"PATH": str(project / "tools")})
+            self.assertTrue(Path(found).is_absolute())
+            self.assertTrue(Path(found).samefile(fake))
+
+    def test_p05_path_with_spaces_and_chinese_works_in_probes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "工程 tools"
+            fake = write_help_cli(project / "工具 bin", FULL_CONTROLLED_HELP)
+            env = {"PATH": "", "STEP_ROUTER_STEP_CLI": str(fake)}
+            found = step_code.find_step_cli(env)
+            self.assertTrue(Path(found).samefile(fake))
+            self.assertEqual(step_code.cli_version(found, env), "0.1.3")
+            ok, missing = step_code.verify_controlled_cli_support(found, env)
+            self.assertTrue(ok, missing)
+
+    def test_p06_version_probe_capability_probe_and_launch_use_same_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            fake = write_help_cli(project / "tools", FULL_CONTROLLED_HELP)
+            found = step_code.find_step_cli({"PATH": "", "STEP_ROUTER_STEP_CLI": str(fake)})
+            commands = []
+            def fake_run(cmd, **kwargs):
+                commands.append(cmd[0])
+                return subprocess.CompletedProcess(cmd, 0, "0.1.3\n" if "--version" in cmd else FULL_CONTROLLED_HELP, "")
+            with patch.object(step_code.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(step_code.cli_version(found, {}), "0.1.3")
+                ok, missing = step_code.verify_controlled_cli_support(found, {})
+                self.assertTrue(ok, missing)
+            self.assertEqual(commands, [found, found])
+            class FakeProc:
+                def wait(self):
+                    return 0
+            with patch.object(step_code.subprocess, "Popen", return_value=FakeProc()) as popen:
+                self.assertEqual(step_code.run_step_cli(found, ["--version"], {}, project), 0)
+            self.assertEqual(popen.call_args.args[0][0], found)
+
+    def test_p07_capability_probe_uses_separate_temporary_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            project.mkdir()
+            fake = write_help_cli(project / "tools", FULL_CONTROLLED_HELP)
+            observed = {}
+            def fake_run(cmd, **kwargs):
+                observed["cwd"] = kwargs.get("cwd")
+                observed["exists_during"] = Path(kwargs["cwd"]).is_dir()
+                return subprocess.CompletedProcess(cmd, 0, FULL_CONTROLLED_HELP, "")
+            with contextlib.chdir(project), patch.object(step_code.subprocess, "run", side_effect=fake_run):
+                ok, missing = step_code.verify_controlled_cli_support(str(fake), {})
+            self.assertTrue(ok, missing)
+            self.assertNotEqual(Path(observed["cwd"]).resolve(), project.resolve())
+            self.assertTrue(observed["exists_during"])
+            self.assertFalse(Path(observed["cwd"]).exists())
+
+    def test_p08_relative_path_launch_scenario_with_project_fake_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            fake = write_help_cli(project / "tools", FULL_CONTROLLED_HELP)
+            relative = "./" + Path(os.path.relpath(fake, project)).as_posix()
+            env = {
+                "PATH": "",
+                "STEP_ROUTER_HOME": str(root / "home"),
+                "STEP_ROUTER_STEP_CLI": relative,
+                "STEP_ROUTER_CONTROLLED_ENV": "1",
+                "STEP_ROUTER_CODE_ENDPOINT": "http://127.0.0.1:19001/v1",
+                "STEP_PLAN_API_KEY": SECRET,
+            }
+            with patch.object(step_code, "ROOT", root / "repo"), \
+                    patch.object(service, "ensure_service", return_value=service.ServiceEndpoint("http://127.0.0.1:19001/v1", None)), \
+                    contextlib.chdir(project):
+                code = launcher.run_launch(launcher.parse_args(["--print", "hi"]), env)
+            self.assertEqual(code, 0)
+            self.assertTrue((root / "home" / "step-code" / "step-router.config.json").is_file())
+
+    def test_p09_decoy_flag_prefixes_do_not_count_as_supported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = paths_for(Path(tmp) / "home")
+            ensure_config(paths, "http://127.0.0.1:8899/v1")
+            decoys = "--no-skills-cache --no-extensions-legacy --no-prompt-templates-preview --no-context-files-backup"
+            with patch.object(step_code.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, decoys, "")):
+                ok, missing = step_code.verify_controlled_cli_support("step", {})
+            self.assertFalse(ok)
+            self.assertEqual(missing, ["--no-skills", "--no-extensions", "--no-prompt-templates", "--no-context-files"])
+
+    def test_p10_all_required_flags_with_only_similar_long_names_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = paths_for(Path(tmp) / "home")
+            ensure_config(paths, "http://127.0.0.1:8899/v1")
+            decoys = "--no-skills-extra --no-extensions-extra --no-prompt-templates-extra --no-context-files-extra"
+            with patch.object(step_code.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, decoys, "")):
+                ok, missing = step_code.verify_controlled_cli_support("step", {})
+            self.assertFalse(ok)
+            self.assertEqual(len(missing), 4)
+
+    def test_p11_help_with_indentation_commas_and_descriptions_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = paths_for(Path(tmp) / "home")
+            ensure_config(paths, "http://127.0.0.1:8899/v1")
+            help_text = FULL_CONTROLLED_HELP + "  --no-skills-cache   A different option\n"
+            with patch.object(step_code.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, help_text, "")):
+                ok, missing = step_code.verify_controlled_cli_support("step", {})
+            self.assertTrue(ok)
+            self.assertEqual(missing, [])
+
+    def test_p12_empty_nonzero_timeout_and_oserror_fail_closed(self):
+        required = ["--no-skills", "--no-extensions", "--no-prompt-templates", "--no-context-files"]
+        full = " ".join(required) + "\n"
+        missing_context = "--no-skills --no-extensions --no-prompt-templates\n"
+        decoys = "--no-skills-cache --no-extensions-legacy --no-prompt-templates-preview --no-context-files-backup\n"
+        cases = [
+            ("empty_stdout", {"return_value": subprocess.CompletedProcess([], 0, "", "")}, (False, [])),
+            ("whitespace_stdout", {"return_value": subprocess.CompletedProcess([], 0, "   \r\n\t", "")}, (False, [])),
+            ("none_stdout", {"return_value": subprocess.CompletedProcess([], 0, None, "")}, (False, [])),
+            ("empty_stdout_full_stderr", {"return_value": subprocess.CompletedProcess([], 0, "", full)}, (False, [])),
+            ("nonzero_full_stdout", {"return_value": subprocess.CompletedProcess([], 2, full, "")}, (False, [])),
+            ("timeout", {"side_effect": subprocess.TimeoutExpired(["--help"], 15)}, (False, [])),
+            ("oserror", {"side_effect": OSError("cannot execute")}, (False, [])),
+            ("missing_context_files", {"return_value": subprocess.CompletedProcess([], 0, missing_context, "")}, (False, ["--no-context-files"])),
+            ("decoys_only", {"return_value": subprocess.CompletedProcess([], 0, decoys, "")}, (False, required)),
+            ("all_supported", {"return_value": subprocess.CompletedProcess([], 0, full, "")}, (True, [])),
+        ]
+        for name, outcome, expected in cases:
+            with self.subTest(name=name), patch.object(step_code.subprocess, "run", **outcome):
+                result = step_code.verify_controlled_cli_support("step", {})
+            self.assertEqual(result, expected)
+
+    def test_p13_controlled_flags_and_other_args_keep_order(self):
+        args = build_cli_args(
+            model=AUTO_MODEL, session="session-one",
+            passthrough=("--tools", "read", "--extension", "guard.js", "--print", "hi"),
+            controlled_env=True,
+        )
+        self.assertEqual(args, [
+            "--model", AUTO_MODEL, "--session", "session-one",
+            "--no-skills", "--no-extensions", "--no-prompt-templates", "--no-context-files",
+            "--tools", "read", "--extension", "guard.js", "--print", "hi",
+        ])
+
+    def test_p15_bare_override_uses_path_lookup_not_cwd_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            cwd_fake = write_help_cli(project, FULL_CONTROLLED_HELP)
+            path_dir = root / "bin"
+            path_fake = write_help_cli(path_dir, FULL_CONTROLLED_HELP)
+            env = {"PATH": str(path_dir), "STEP_ROUTER_STEP_CLI": "step"}
+            with contextlib.chdir(project), patch.object(
+                step_code.shutil, "which", return_value=str(path_fake),
+            ) as which:
+                found = step_code.find_step_cli(env)
+            which.assert_called_once_with("step", path=str(path_dir))
+            self.assertTrue(Path(found).is_absolute())
+            self.assertTrue(Path(found).samefile(path_fake))
+            self.assertFalse(Path(found).samefile(cwd_fake))
+
+    def test_p16_posix_fake_cli_render_uses_builtin_printf_and_safe_quoting(self):
+        tricky = (
+            "Options:\n"
+            "  --no-skills, -ns      keep 'single quotes', 100% literal $HOME, `tick`, and \\ slash\n"
+            "  --no-extensions, -ne  Disable extension discovery\n"
+            "  --no-prompt-templates, -np\n"
+            "  --no-context-files, -nc\n"
+        )
+        script = render_posix_help_cli(tricky, version="0.1.3")
+        self.assertTrue(script.startswith("#!/bin/sh\n"))
+        self.assertIn("printf '%s' " + shlex.quote(tricky), script)
+        self.assertIn("printf '%s\\n' 0.1.3", script)
+        self.assertIn("|| exit 1", script)
+        self.assertNotIn("cat <<", script)
+        for tool in ("cat", "sed", "awk", "env"):
+            self.assertNotRegex(script, rf"(?m)^\s*{tool}\b")
+        self.assertEqual(shlex.split(shlex.quote(tricky)), [tricky])
+
+    def test_p17_posix_fake_cli_outputs_help_with_empty_path(self):
+        tricky = (
+            "Options:\n"
+            "  --no-skills, -ns      keep 'single quotes' and 100% literal $HOME `tick` \\ slash\n"
+            "  --no-context-files, -nc\n"
+        )
+        if os.name == "nt":
+            for text in (FULL_CONTROLLED_HELP, tricky):
+                script = render_posix_help_cli(text)
+                self.assertIn("printf '%s' " + shlex.quote(text), script)
+                self.assertEqual(shlex.split(shlex.quote(text)), [text])
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, text in enumerate((FULL_CONTROLLED_HELP, tricky)):
+                path = Path(tmp) / f"step-{index}"
+                path.write_text(render_posix_help_cli(text), encoding="utf-8", newline="\n")
+                path.chmod(0o700)
+                version = subprocess.run(
+                    [str(path), "--version"], capture_output=True, text=True,
+                    encoding="utf-8", env={"PATH": ""},
+                )
+                self.assertEqual(version.returncode, 0, version.stderr)
+                self.assertEqual(version.stdout, "0.1.3\n")
+                help_result = subprocess.run(
+                    [str(path), "--help"], capture_output=True, text=True,
+                    encoding="utf-8", env={"PATH": ""},
+                )
+                self.assertEqual(help_result.returncode, 0, help_result.stderr)
+                self.assertEqual(help_result.stdout, text)
 
 
 if __name__ == "__main__":

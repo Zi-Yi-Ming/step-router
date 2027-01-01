@@ -258,6 +258,24 @@ def run_launch(options: LauncherOptions, base_env: Mapping[str, str]) -> int:
             file=sys.stderr,
         )
         return EXIT_USAGE
+    controlled_env = step_code.controlled_env_enabled(base_env)
+    if controlled_env:
+        supported, missing = step_code.verify_controlled_cli_support(cli, base_env)
+        if not supported:
+            if missing:
+                print(
+                    "sr: controlled environment requires Step Code CLI support for: "
+                    + ", ".join(missing)
+                    + "; refusing to launch without isolation",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "sr: could not verify Step Code CLI support for the controlled environment; "
+                    "refusing to launch without isolation",
+                    file=sys.stderr,
+                )
+            return EXIT_ERROR
     try:
         step_code.ensure_config(paths, endpoint)
         router_env = router_environment(base_env, root, read_env_files=env_files_enabled(base_env))
@@ -312,7 +330,9 @@ def run_launch(options: LauncherOptions, base_env: Mapping[str, str]) -> int:
         )
         return EXIT_ERROR
 
-    cli_env = step_code.build_cli_env(base_env, paths, session_dir=session_dir)
+    cli_env = step_code.build_cli_env(
+        base_env, paths, session_dir=session_dir, controlled_env=controlled_env,
+    )
     restore_choice = None
     if restore_ref is not None:
         restore_choice = step_code.resolve_restore_model(
@@ -341,6 +361,7 @@ def run_launch(options: LauncherOptions, base_env: Mapping[str, str]) -> int:
         resume=options.resume,
         session=restore_ref.session_id if restore_ref is not None else session_argument,
         passthrough=options.passthrough,
+        controlled_env=controlled_env,
     )
     start_size = None
     if restore_ref is not None:
@@ -414,6 +435,22 @@ def collect_diagnostics(base_env: Mapping[str, str]) -> tuple[list[Check], list[
         version = step_code.cli_version(cli, base_env)
         detail = cli + (f" (version {version})" if version else "")
         checks.append(Check("Step Code CLI detected", "ok", detail))
+        if step_code.controlled_env_enabled(base_env):
+            supported, missing = step_code.verify_controlled_cli_support(cli, base_env)
+            if supported:
+                checks.append(Check(
+                    "Controlled CLI isolation support", "ok", "required isolation flags supported",
+                ))
+            elif missing:
+                checks.append(Check(
+                    "Controlled CLI isolation support", "fail", "missing: " + ", ".join(missing),
+                ))
+                blockers.append("Step Code CLI lacks controlled isolation flags: " + ", ".join(missing))
+            else:
+                checks.append(Check(
+                    "Controlled CLI isolation support", "fail", "could not verify CLI --help support",
+                ))
+                blockers.append("Step Code CLI controlled isolation support could not be verified")
     else:
         checks.append(Check("Step Code CLI detected", "fail", "`step` was not found on PATH"))
         blockers.append("Step Code CLI is not available")

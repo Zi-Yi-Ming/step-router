@@ -192,17 +192,21 @@ Kai、Vela 和 Pico 是实验候选模型，不是默认在线路由策略。历
 
 Step Code 启动器（`sr`）的验证层次：
 
-- 离线单元测试：784 项通过，0 失败、0 错误、0 跳过；另有 B0 FakeProbe 回归 43/43 通过。
-- 真实 Step Code CLI `0.1.3` + 本地 Mock（经生产启动器）：38 项检查通过（21 次 CLI 调用、17 次 Mock 请求），覆盖模型发现、provider、自动/覆盖后的模型持久化、撞名项目隔离、`--session` 校验、doctor 隔离、工具循环，以及不迁移原版凭据。
-- 真实 Step Code CLI + 官方 Router 镜像 + 本地 Mock：6 个 Case、7 次模型 POST 全部通过，覆盖真实 read 工具成功、工具循环后的固定 Flash 恢复、切回 auto 后的恢复、三层无 Key Router 复用、配置不匹配负对照及清理确认。历史无 Key 假阳性不作为本轮证据。
+- 离线单元与 loopback 测试覆盖配置渲染、隔离 CLI 环境、CLI 路径与参数处理、受控模式能力检查、doctor 检查、Mock Docker/HTTP、会话/模型持久化以及 PowerShell 包装脚本。
+- 真实 Step Code CLI `0.1.3` + 本地 Mock（经生产启动器）覆盖模型/provider 映射、自动/覆盖后的模型持久化、撞名项目隔离、`--session` 校验、doctor 隔离、工具循环，以及不迁移原版凭据。
+- 真实 Step Code CLI + 官方 Router 镜像 + 本地 Mock 验证了 read 工具成功执行、工具循环后的固定 Flash 恢复、切回 Auto 后的会话恢复、无 Key 复用已有 Router、配置不匹配负对照及清理确认。
+- 真实 Step Code CLI `0.1.3` + 官方 Semantic Router v0.5.0 + 真实 Step Plan（非交互式 `--print`、默认推理强度）覆盖固定 Step 5 与固定 Flash、Auto → Step 5 与 Auto → Flash、真实 Flash read 工具调用及工具结果回传、工具循环后的同会话 `-c` 恢复、切回 Auto、Auto 偏好下的跨模型恢复，以及第二终端无 Key 复用已有 Router。另已完成部分真实非交互式 Auto 工具循环与跨模型连续性验证：Auto T1 经 `flash-simple` → Flash read → `step5-tool-loop` → Step 5 后续处理；Auto T2 恢复同一会话完成多次工具调用与工具循环后续请求；Auto T3 恢复会话后保持 Auto 路由、在上一轮 Step 5 之后切换到 Flash，并在无 Key 的第二终端复用已有 Router。这些结果不代表任意工具或任意跨模型历史均已覆盖。真实 HTTPS 上游请求正文未直接观测，Router v0.5.0 仍会把部分 Step Plan 错误表现为通用 HTTP 400。
+- 固定 Flash、固定 Step 5 与 Auto 在轻量代码阅读和 README 编辑任务上的单次对比仅作方向性证据，不构成生产性能、成本或质量承诺。
 
-当前版本尚未验证：真实交互式 TTY 会话、真实 Step Plan 上游、真实日常编程任务。历史 Phase 5D-1C 结果仍作为独立既有证据保留。
+当前版本尚未验证：交互式 TTY 会话、长期稳定性、广泛的复杂真实工程任务、任意工具/跨模型历史连续性、自动推理强度调度、缓存感知动态路由收益，以及成本、延迟或任务成功率收益。历史 Phase 5D-1C 结果仍作为独立既有证据保留。
 
 ## 限制
 - 独立产品，不是 StepFun 官方服务。
-- 未实现缓存感知的在线路由或自动 reasoning-effort 调度。
+- Auto 与固定 Step 5 使用 adaptive thinking；固定 Flash 保持默认的 budget-based thinking 请求形态。`xhigh`/`max` 扩展映射仅由固定 Step 5 声明。未实现自动 reasoning-effort 调度或缓存感知的在线路由。
 - 合成评测标签不衡量真实回答质量、任务成功率、费用节省或缓存收益。
-- `sr` 关闭 Step Code 的多智能体 workflow 能力，且不继承用户级 MCP、Skills、扩展或原版会话。
+- `sr` 关闭 Step Code 的多智能体 workflow 能力，且不继承原版 `~/.stepcode` 的 MCP、Skills、扩展或会话。普通模式仍会发现共享 `.agents`/`.claude` Skills 与项目上下文文件；`STEP_ROUTER_CONTROLLED_ENV=1` 会禁用这些来源，且启动器与 `sr doctor` 都会在继续前核验所需 CLI 支持。受控模式会把 CLI 子进程的 `HOME`/`USERPROFILE`/XDG/`APPDATA` 重定向到产品目录，并保留显式 `--extension` 路径；它本身不是文件路径级沙箱，`--tools` 只限制工具名称，不限制路径。
 - `sr -r` 可恢复历史，但在未指定 `--model` 时会回落到自动路由，因为原生选择器在启动后才确定会话。
 - 同一项目若通过不同路径写法（移动/重命名目录或 junction）访问，会使用新的按项目会话目录。
-- 本轮启动器修复后，官方 Router 镜像与 Docker 生命周期的真实复验尚未进行。
+- 官方 Semantic Router v0.5.0 无法解码部分 Step Plan 错误信封，会把上游错误表现为通用 HTTP 400。
+- 真实 Step Plan 验证使用非交互式 `--print` 和默认推理强度；固定 Flash/Step 5 与 Auto → Step 5/Flash 调用、Flash read 工具后续处理，以及部分 Auto 工具循环/跨模型连续性已通过；交互式 TTY 会话、长期稳定性、广泛复杂工程任务和任意工具/跨模型历史仍需单独验证。
+- 尚无证据表明路由降低了成本、延迟或提高了任务成功率。
