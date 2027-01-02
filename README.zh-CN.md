@@ -166,6 +166,12 @@ python -m step_router router stop
 
 vLLM Semantic Router 在转发请求前完成在线选模。复杂规则优先于简单规则。这是可解释的确定性规则，不是训练得到的语义分类器。
 
+### 实验性候选策略
+
+生产默认策略仍是 Baseline `native-routing` recipe。实验性候选 overlay（`config/policies/lightweight-dev.yaml`）目前只通过 `render_config(..., policy="lightweight-dev")` 和 `scripts/integration_mock.py --policy lightweight-dev` 显式启用评测；`sr`、`router start` 与 `router validate` 仍使用 Baseline，现有公开模型 ID 与别名语义不变。
+
+在合成开发用例和官方镜像 + 本地 Mock 验收中，候选策略通过关键词规则把起草提交说明、列出输入中已有的配置默认值等轻量任务交给 Flash。复杂任务、长上下文、带对话历史的请求、活跃工具循环和明确的文件操作仍交给 Step 5。显式指定模型时保持用户的选择。在一次小规模真实 Step Plan 对照（R4）中，候选策略减少了 Step 5 的请求数和 token 用量，但 CLI 的总 token 用量上升，四个轻任务的累计等待时间增加了 25.75%。这次对照尚不足以证明延迟、费用、额度消耗或任务质量有稳定改善。详见[原生路由说明](docs/native-routing.md)。
+
 ## 研究与评测
 仓库还包含离线缓存实验和合成语义路由评测。它们是研究工具，不是生产保证。
 
@@ -188,6 +194,7 @@ Kai、Vela 和 Pico 是实验候选模型，不是默认在线路由策略。历
 
 - Messages 覆盖动态路由、两个显式别名、JSON/SSE、工具错误历史、会话标识和鉴权传播。
 - OpenAI 原有 53 个路由用例及 connectivity、工具循环、流式回归均通过。
+- R5.1 使用官方镜像和本地 Mock 验收两套协议。每套协议在 `baseline` 和 `lightweight-dev` 两种策略下均通过全部 100 条开发用例（原有 62 条、R1 新增 26 条、R5 新增 12 条）。Messages 每组由 Mock 接受 106 次 POST 请求，拒绝 0 次。OpenAI 每组记录到 162 次 HTTP POST 请求，与预期一致。四组均未调用真实 Step Plan。
 - A–G cache mock 属于独立的进程内验证，不经过 Router 或 Mock HTTP 服务。
 
 Step Code 启动器（`sr`）的验证层次：
@@ -210,3 +217,4 @@ Step Code 启动器（`sr`）的验证层次：
 - 官方 Semantic Router v0.5.0 无法解码部分 Step Plan 错误信封，会把上游错误表现为通用 HTTP 400。
 - 真实 Step Plan 验证使用非交互式 `--print` 和默认推理强度；固定 Flash/Step 5 与 Auto → Step 5/Flash 调用、Flash read 工具后续处理，以及部分 Auto 工具循环/跨模型连续性已通过；交互式 TTY 会话、长期稳定性、广泛复杂工程任务和任意工具/跨模型历史仍需单独验证。
 - 尚无证据表明路由降低了成本、延迟或提高了任务成功率。
+- R5 新增的候选保护规则已通过离线测试与官方 Router 镜像 + 本地 Mock 验证，尚未在真实 Step Plan 上重跑。

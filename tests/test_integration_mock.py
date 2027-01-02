@@ -4,13 +4,16 @@ import copy
 import io
 import json
 import subprocess
+import tempfile
 import unittest
+from collections import Counter
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from scripts import integration_mock
-from scripts.mock_step_plan import authorization_fingerprint
+from scripts.mock_step_plan import authorization_fingerprint, build_mock_response, build_mock_stream_chunks
+from step_router.router import render_config as real_render_config
 
 
 USAGE = {
@@ -340,7 +343,7 @@ class IntegrationCleanupTests(unittest.TestCase):
             mock_record(request_body(), model="mock-flash"),
         ]
 
-        def render_config(_template, target, _env, profile="openai"):
+        def render_config(_template, target, _env, profile="openai", policy="baseline"):
             target.write_text("debug: false\n", encoding="utf-8")
             return target
 
@@ -362,6 +365,7 @@ class IntegrationCleanupTests(unittest.TestCase):
             patch.object(integration_mock, "run_case", return_value={"case_id": "mock"}),
             patch.object(integration_mock, "run_tool_loop", return_value={}),
             patch.object(integration_mock, "run_stream_checks", return_value={}),
+            patch.object(integration_mock, "run_dev_matrix", return_value={"cases": 0, "rows": []}),
             patch.object(integration_mock, "read_records", return_value=records),
             patch.object(integration_mock.cache, "run_experiment", return_value={"status": "completed_mock", "attempted": 0}) as run_experiment,
             patch.object(integration_mock, "assert_cache_mock_coverage", return_value={
@@ -506,21 +510,89 @@ class MessagesIntegrationTests(unittest.TestCase):
 
 
 class MessagesMainOrchestrationTests(unittest.TestCase):
+    BASE_PROVIDERS = [
+        "mock-step-5", "mock-flash", "mock-flash", "mock-flash", "mock-step-5", "mock-step-5",
+    ]
+    MATRIX_PROVIDERS = ["mock-step-5"] * 79 + ["mock-flash"] * 21
+
     @contextmanager
     def boundaries(self, profile: str = "messages"):
         process = Mock()
+        process.wait.return_value = 0
         path = "/step_plan/v1/messages" if profile == "messages" else "/step_plan/v1/chat/completions"
-        records = [
-            {"path": path, "model": "mock-step-5", "body": {"model": "mock-step-5"}, "x_api_key_present": True, "x_api_key_sha256": authorization_fingerprint("validation-only"), "authorization_present": True, "authorization_sha256": authorization_fingerprint("Bearer validation-only")},
-            {"path": path, "model": "mock-flash", "body": {"model": "mock-flash"}, "x_api_key_present": True, "x_api_key_sha256": authorization_fingerprint("validation-only"), "authorization_present": True, "authorization_sha256": authorization_fingerprint("Bearer validation-only")},
-        ]
+
+        def make_record(model):
+            return {
+                "path": path,
+                "model": model,
+                "body": {"model": model},
+                "x_api_key_present": True,
+                "x_api_key_sha256": authorization_fingerprint("validation-only"),
+                "authorization_present": True,
+                "authorization_sha256": authorization_fingerprint("Bearer validation-only"),
+            }
+
+        if profile == "messages":
+            records = [
+                make_record(model) for model in self.BASE_PROVIDERS + self.MATRIX_PROVIDERS
+            ]
+        else:
+            records = [make_record("mock-step-5"), make_record("mock-flash")]
         models = {"data": [{"id": model} for model in [
             "step-router", "step-5-explicit", "step-3.7-flash-explicit",
             "step-router-v2", "vllm-sr/auto", "stepthesis/step5", "stepthesis/step37-flash",
         ]]}
+        initial_stats = {
+            "enforcement": "hard", "hard_limit": 106, "accepted_requests": 0, "rejected_requests": 0,
+        }
+        final_stats = {
+            "enforcement": "hard", "hard_limit": 106,
+            "accepted_requests": len(records) if profile == "messages" else 0,
+            "rejected_requests": 0,
+        }
+
+        def fake_messages_checks(_port, _mock_log, ledger=None):
+            if ledger is not None:
+                for index, provider in enumerate(self.BASE_PROVIDERS):
+                    ledger.append({
+                        "stage": "base_messages",
+                        "label": f"base-{index}",
+                        "mock_requests_before": index,
+                        "mock_requests_after": index + 1,
+                        "mock_requests_delta": 1,
+                        "expected_provider_model": provider,
+                        "provider_model": provider,
+                        "path": "/step_plan/v1/messages",
+                        "status": "PASS",
+                    })
+            return {"requests": 6}
+
+        def fake_dev_matrix(_port, _mock_log, _policy, _profile, progress=None, ledger=None):
+            if profile == "messages" and ledger is not None:
+                for index, provider in enumerate(self.MATRIX_PROVIDERS):
+                    cursor = len(self.BASE_PROVIDERS) + index
+                    ledger.append({
+                        "stage": "dev_matrix",
+                        "case_id": f"case-{index}",
+                        "case_index": index,
+                        "mock_requests_before": cursor,
+                        "mock_requests_after": cursor + 1,
+                        "mock_requests_delta": 1,
+                        "expected_provider_model": provider,
+                        "provider_model": provider,
+                        "path": "/step_plan/v1/messages",
+                        "status": "PASS",
+                    })
+            return {"cases": 0, "rows": []}
+
+        fetch_patch = (
+            patch.object(integration_mock, "fetch_mock_stats", side_effect=[initial_stats, final_stats])
+            if profile == "messages"
+            else patch.object(integration_mock, "fetch_mock_stats", return_value=initial_stats)
+        )
         with (
             patch.object(integration_mock.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")),
-            patch.object(integration_mock.subprocess, "Popen", return_value=process),
+            patch.object(integration_mock.subprocess, "Popen", return_value=process) as popen,
             patch.object(integration_mock, "free_port", side_effect=[18080, 18081]),
             patch.object(integration_mock, "wait_http"),
             patch.object(integration_mock, "urlopen", return_value=io.BytesIO(json.dumps(models).encode())),
@@ -532,14 +604,18 @@ class MessagesMainOrchestrationTests(unittest.TestCase):
             patch.object(integration_mock, "run_case", return_value={"case_id": "mock"}) as run_case,
             patch.object(integration_mock, "run_tool_loop", return_value={}) as tool_loop,
             patch.object(integration_mock, "run_stream_checks", return_value={}) as stream_checks,
-            patch.object(integration_mock, "run_messages_checks", return_value={"requests": 6}) as messages_checks,
+            patch.object(integration_mock, "run_messages_checks", side_effect=fake_messages_checks) as messages_checks,
+            patch.object(integration_mock, "run_dev_matrix", side_effect=fake_dev_matrix) as dev_matrix,
+            patch.object(integration_mock, "post_chat", side_effect=AssertionError("OpenAI chat used in Messages mode")) as post_chat,
             patch.object(integration_mock, "read_records", return_value=records),
+            fetch_patch as fetch_stats,
         ):
             yield {
-                "process": process, "start": start, "cleanup": cleanup,
+                "process": process, "start": start, "cleanup": cleanup, "popen": popen,
                 "verification": verification, "cache_run": cache_run, "cache_assert": cache_assert,
                 "run_case": run_case, "tool_loop": tool_loop, "stream_checks": stream_checks,
-                "messages_checks": messages_checks,
+                "messages_checks": messages_checks, "dev_matrix": dev_matrix, "post_chat": post_chat,
+                "fetch_stats": fetch_stats,
             }
 
     def test_messages_main_skips_all_openai_checks_and_cleans_up(self):
@@ -548,7 +624,28 @@ class MessagesMainOrchestrationTests(unittest.TestCase):
         report = json.loads(stdout.getvalue())
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["profile"], "messages")
+        self.assertEqual(report["policy"], "baseline")
+        self.assertEqual(report["mock_post_budget"], 106)
         self.assertEqual(report["messages_checks"], {"requests": 6})
+        self.assertEqual(report["dev_matrix"], {"cases": 0, "rows": []})
+        accounting = report["request_accounting"]
+        self.assertEqual(accounting["anomalies"], [])
+        self.assertEqual(accounting["accepted_post_observed"], 106)
+        self.assertEqual(accounting["provider_model_counts"], {"mock-step-5": 82, "mock-flash": 24})
+        self.assertEqual(accounting["base_provider_model_counts"], {"mock-step-5": 3, "mock-flash": 3})
+        self.assertEqual(accounting["matrix_provider_model_counts"], {"mock-step-5": 79, "mock-flash": 21})
+        self.assertEqual(accounting["unattributed_requests"], 0)
+        self.assertEqual(accounting["stats_initial"]["hard_limit"], 106)
+        self.assertEqual(accounting["stats_final"]["accepted_requests"], 106)
+        self.assertEqual(report["policy_identity"]["policy"], "baseline")
+        self.assertIsNone(report["policy_identity"]["overlay_sha256"])
+        self.assertEqual(report["policy_identity"]["candidate_keyword_signals_present"], [])
+        self.assertEqual(report["matrix_statistics"]["total"], 100)
+        self.assertEqual(report["matrix_statistics"]["executed"], 0)
+        self.assertEqual(report["matrix_statistics"]["held_out"]["status"], "NOT_RUN")
+        self.assertIsNone(report["matrix_statistics"]["held_out"]["coverage_rate"])
+        self.assertEqual(report["matrix_statistics"]["auto_only"]["expected_step5"], 77)
+        self.assertEqual(report["matrix_statistics"]["auto_only"]["expected_flash"], 20)
         for key in ("connectivity", "routing_cases", "routing_matrix", "tool_loop", "stream_checks", "cache_mock"):
             self.assertIsNone(report[key])
         mocked["verification"].assert_not_called()
@@ -558,7 +655,16 @@ class MessagesMainOrchestrationTests(unittest.TestCase):
         mocked["tool_loop"].assert_not_called()
         mocked["stream_checks"].assert_not_called()
         mocked["messages_checks"].assert_called_once()
+        mocked["post_chat"].assert_not_called()
+        mocked["dev_matrix"].assert_called_once()
+        self.assertEqual(mocked["dev_matrix"].call_args.args[2:], ("baseline", "messages"))
+        self.assertEqual(mocked["fetch_stats"].call_count, 2)
+        mock_command = mocked["popen"].call_args.args[0]
+        self.assertIn("--max-requests", mock_command)
+        self.assertEqual(mock_command[mock_command.index("--max-requests") + 1], "106")
         self.assertEqual(mocked["start"].call_args.kwargs["profile"], "messages")
+        self.assertEqual(mocked["start"].call_args.kwargs["policy"], "baseline")
+        self.assertEqual(mocked["start"].call_args.kwargs["pull"], "never")
         mocked["cleanup"].assert_called_once()
         mocked["process"].terminate.assert_called_once_with()
         mocked["process"].wait.assert_called_once_with(timeout=10)
@@ -568,12 +674,35 @@ class MessagesMainOrchestrationTests(unittest.TestCase):
             mocked["messages_checks"].side_effect = RuntimeError("messages failed")
             with redirect_stderr(io.StringIO()) as stderr:
                 self.assertEqual(integration_mock.main("messages"), 1)
-        self.assertIn("messages failed", stderr.getvalue())
+        failure = json.loads(stderr.getvalue())
+        self.assertIn("messages failed", failure["detail"])
+        progress = failure["progress"]
+        matrix = progress["matrix"]
+        self.assertEqual(matrix["completed"], [])
+        self.assertEqual(matrix["failed"], [])
+        self.assertEqual(len(matrix["not_run"]), 100)
+        self.assertEqual(matrix["not_run"], matrix["expected_case_ids"])
+        self.assertIsInstance(progress["request_accounting"], dict)
         mocked["verification"].assert_not_called()
         mocked["cache_run"].assert_not_called()
         mocked["cleanup"].assert_called_once()
         mocked["process"].terminate.assert_called_once_with()
         mocked["process"].wait.assert_called_once_with(timeout=10)
+
+    def test_messages_main_rejects_invalid_initial_mock_stats(self):
+        with self.boundaries() as mocked:
+            mocked["fetch_stats"].side_effect = [
+                {"enforcement": "disabled", "hard_limit": None, "accepted_requests": 0, "rejected_requests": 0},
+                {"enforcement": "hard", "hard_limit": 106, "accepted_requests": 0, "rejected_requests": 0},
+            ]
+            with redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(integration_mock.main("messages"), 1)
+        self.assertIn("enforcement is not hard", stderr.getvalue())
+        mocked["start"].assert_not_called()
+        mocked["cleanup"].assert_not_called()
+        mocked["messages_checks"].assert_not_called()
+        mocked["dev_matrix"].assert_not_called()
+        mocked["process"].terminate.assert_called_once_with()
 
     def test_openai_main_keeps_full_verification_and_cache_behavior(self):
         with self.boundaries("openai") as mocked, redirect_stdout(io.StringIO()) as stdout:
@@ -581,12 +710,498 @@ class MessagesMainOrchestrationTests(unittest.TestCase):
         report = json.loads(stdout.getvalue())
         self.assertEqual(report["connectivity"], {"passed": True})
         self.assertEqual(report["cache_mock"], {"status": "completed_mock"})
+        self.assertIsNone(report["mock_post_budget"])
         mocked["verification"].assert_called_once()
         mocked["cache_run"].assert_called_once()
         mocked["run_case"].assert_called()
         mocked["tool_loop"].assert_called_once()
         mocked["stream_checks"].assert_called_once()
+        mocked["dev_matrix"].assert_called_once()
+        self.assertEqual(mocked["dev_matrix"].call_args.args[2:], ("baseline", "openai"))
         mocked["messages_checks"].assert_not_called()
+        mock_command = mocked["popen"].call_args.args[0]
+        self.assertNotIn("--max-requests", mock_command)
+        mocked["fetch_stats"].assert_not_called()
+
+    def test_messages_main_rejects_policy_identity_mismatch_before_start(self):
+        with self.boundaries() as mocked:
+            mocked["start"].side_effect = None
+            with patch.object(
+                integration_mock, "verify_policy_identity",
+                side_effect=AssertionError("policy identity mismatch"),
+            ), redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(integration_mock.main("messages"), 1)
+        self.assertIn("policy identity mismatch", stderr.getvalue())
+        mocked["start"].assert_not_called()
+        mocked["cleanup"].assert_not_called()
+        mocked["messages_checks"].assert_not_called()
+        mocked["dev_matrix"].assert_not_called()
+        mocked["process"].terminate.assert_called_once_with()
+
+    def test_messages_main_report_includes_complete_matrix_statistics(self):
+        cases = integration_mock.load_dev_cases()
+
+        def complete_dev_matrix(_port, _mock_log, policy, _profile, progress=None, ledger=None):
+            rows = []
+            for index, case in enumerate(cases):
+                expected = integration_mock.policy_expectation(case, policy)
+                model = expected["logical_model"]
+                provider = integration_mock.PROVIDER_MODELS[model]
+                rows.append({
+                    "case_id": case["case_id"],
+                    "status": "PASS",
+                    "selected_model": model,
+                    "decision": expected["acceptable_decisions"][0],
+                    "provider_model": provider,
+                    "mock_requests_delta": 1,
+                    "evidence": {"checks": {}},
+                })
+                if ledger is not None:
+                    cursor = 6 + index
+                    ledger.append({
+                        "stage": "dev_matrix",
+                        "case_id": case["case_id"],
+                        "case_index": index,
+                        "mock_requests_before": cursor,
+                        "mock_requests_after": cursor + 1,
+                        "mock_requests_delta": 1,
+                        "expected_provider_model": provider,
+                        "provider_model": provider,
+                        "body_model": provider,
+                        "path": "/step_plan/v1/messages",
+                        "x_api_key_present": True,
+                        "x_api_key_fingerprint_match": True,
+                        "authorization_present": True,
+                        "authorization_fingerprint_match": True,
+                        "upstream_available": True,
+                        "status": "PASS",
+                    })
+            if progress is not None:
+                progress["matrix"] = {
+                    "expected_cases": len(cases),
+                    "expected_case_ids": [case["case_id"] for case in cases],
+                    "completed": rows,
+                    "completed_case_ids": [case["case_id"] for case in cases],
+                    "failed": [],
+                    "failed_case_ids": [],
+                    "not_run": [],
+                    "current": None,
+                }
+            return {"cases": len(rows), "rows": rows}
+
+        with self.boundaries() as mocked, redirect_stdout(io.StringIO()) as stdout:
+            mocked["dev_matrix"].side_effect = complete_dev_matrix
+            self.assertEqual(integration_mock.main("messages"), 0)
+        report = json.loads(stdout.getvalue())
+        stats = report["matrix_statistics"]
+        self.assertEqual(stats["total"], 100)
+        self.assertEqual(stats["executed"], 100)
+        self.assertEqual(stats["passed"], 100)
+        self.assertEqual(stats["failed"], 0)
+        self.assertEqual(stats["not_run"], 0)
+        self.assertEqual(stats["all"]["actual_step5"], 79)
+        self.assertEqual(stats["all"]["actual_flash"], 21)
+        self.assertEqual(stats["held_out"]["status"], "OBSERVED")
+        self.assertEqual(stats["held_out"]["coverage_rate"], 1.0)
+        self.assertEqual(stats["must_step5"]["error_downgrade_count"], 12)
+        self.assertEqual(stats["route_mismatch_count"], 0)
+        self.assertEqual(report["policy_identity"]["policy"], "baseline")
+        self.assertEqual(report["policy_identity"]["template_sha256"], integration_mock._sha256_file(
+            integration_mock.ROOT / "config" / "router.yaml",
+        ))
+
+    def test_failure_evidence_includes_partial_matrix_statistics(self):
+        cases = integration_mock.load_dev_cases()
+        completed_rows = []
+        for case in cases[:43]:
+            expected = integration_mock.policy_expectation(case, "baseline")
+            model = expected["logical_model"]
+            completed_rows.append({
+                "case_id": case["case_id"],
+                "status": "PASS",
+                "selected_model": model,
+                "decision": expected["acceptable_decisions"][0],
+                "provider_model": integration_mock.PROVIDER_MODELS[model],
+                "mock_requests_delta": 1,
+                "evidence": {"checks": {}},
+            })
+        failed_case = cases[43]
+        failed_expected = integration_mock.policy_expectation(failed_case, "baseline")
+        partial_matrix = {
+            "expected_cases": len(cases),
+            "expected_case_ids": [case["case_id"] for case in cases],
+            "completed": completed_rows,
+            "completed_case_ids": [case["case_id"] for case in cases[:43]],
+            "failed": [{
+                "case_id": failed_case["case_id"],
+                "error": "transit failed",
+                "evidence": {
+                    "router_response": {
+                        "selected_model": failed_expected["logical_model"],
+                        "selected_decision": failed_expected["acceptable_decisions"][0],
+                    },
+                    "checks": {"messages_transit": {"status": "failed"}},
+                    "upstream": {"request": {"model": "mock-step-5"}},
+                },
+            }],
+            "failed_case_ids": [failed_case["case_id"]],
+            "not_run": [case["case_id"] for case in cases[44:]],
+            "current": {"case_id": failed_case["case_id"], "error": "transit failed"},
+        }
+
+        def partial_dev_matrix(_port, _mock_log, _policy, _profile, progress=None, ledger=None):
+            progress["stage"] = "dev_matrix"
+            progress["matrix"] = partial_matrix
+            raise AssertionError("dev matrix failed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence_dir = Path(tmp) / "evidence"
+            with self.boundaries() as mocked, redirect_stderr(io.StringIO()):
+                mocked["dev_matrix"].side_effect = partial_dev_matrix
+                self.assertEqual(integration_mock.main("messages", "baseline", evidence_dir), 1)
+            failure_files = list(evidence_dir.glob("failure-messages-baseline-*.json"))
+            self.assertEqual(len(failure_files), 1)
+            failure = json.loads(failure_files[0].read_text(encoding="utf-8"))
+            progress = failure["progress"]
+            stats = progress["matrix_statistics"]
+            self.assertEqual(stats["executed"], 44)
+            self.assertEqual(stats["passed"], 43)
+            self.assertEqual(stats["failed"], 1)
+            self.assertEqual(stats["not_run"], 56)
+            self.assertEqual(stats["allow_flash"]["executed"], 22)
+            self.assertEqual(stats["allow_flash"]["actual_flash"], 2)
+            self.assertEqual(stats["allow_flash"]["actual_step5"], 20)
+            self.assertEqual(stats["allow_flash"]["other_policy_expected_flash_executed"], 16)
+            self.assertEqual(stats["allow_flash"]["actual_step5_other_policy_expected_flash"], 16)
+            self.assertEqual(stats["must_step5"]["error_downgrade_count"], 2)
+            self.assertEqual(stats["held_out"]["status"], "NOT_RUN")
+            self.assertIsNone(stats["held_out"]["coverage_rate"])
+            self.assertEqual(stats["transport_or_protocol_failure_count"], 1)
+            self.assertEqual(stats["transport_or_protocol_failure_case_ids"], ["tool-loop-parallel"])
+            self.assertEqual(progress["policy_identity"]["policy"], "baseline")
+            self.assertNotIn("matrix_statistics_error", progress)
+
+    def _complete_dev_matrix(self, policy, cases):
+        def complete_dev_matrix(_port, _mock_log, matrix_policy, _profile, progress=None, ledger=None):
+            rows = []
+            for index, case in enumerate(cases):
+                expected = integration_mock.policy_expectation(case, matrix_policy)
+                model = expected["logical_model"]
+                provider = integration_mock.PROVIDER_MODELS[model]
+                rows.append({
+                    "case_id": case["case_id"],
+                    "status": "PASS",
+                    "selected_model": model,
+                    "decision": expected["acceptable_decisions"][0],
+                    "provider_model": provider,
+                    "mock_requests_delta": 1,
+                    "evidence": {"checks": {}},
+                })
+                if ledger is not None:
+                    cursor = 6 + index
+                    ledger.append({
+                        "stage": "dev_matrix",
+                        "case_id": case["case_id"],
+                        "case_index": index,
+                        "mock_requests_before": cursor,
+                        "mock_requests_after": cursor + 1,
+                        "mock_requests_delta": 1,
+                        "expected_provider_model": provider,
+                        "provider_model": provider,
+                        "body_model": provider,
+                        "path": "/step_plan/v1/messages",
+                        "x_api_key_present": True,
+                        "x_api_key_fingerprint_match": True,
+                        "authorization_present": True,
+                        "authorization_fingerprint_match": True,
+                        "upstream_available": True,
+                        "status": "PASS",
+                    })
+            if progress is not None:
+                progress["matrix"] = {
+                    "expected_cases": len(cases),
+                    "expected_case_ids": [case["case_id"] for case in cases],
+                    "completed": rows,
+                    "completed_case_ids": [case["case_id"] for case in cases],
+                    "failed": [],
+                    "failed_case_ids": [],
+                    "not_run": [],
+                    "current": None,
+                }
+            return {"cases": len(rows), "rows": rows}
+        return complete_dev_matrix
+
+    def test_a1_t01_compute_matrix_statistics_exception_returns_nonzero(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with self.boundaries() as mocked:
+            with patch.object(
+                integration_mock, "compute_matrix_statistics",
+                side_effect=RuntimeError("statistics exploded"),
+            ), redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = integration_mock.main("messages", "baseline")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(stdout.getvalue(), "")
+        failure = json.loads(stderr.getvalue())
+        self.assertEqual(failure["status"], "failed")
+        self.assertIn("statistics exploded", failure["detail"])
+        progress = failure["progress"]
+        self.assertIn("RuntimeError: statistics exploded", progress["matrix_statistics_error"])
+        self.assertIsNone(progress["matrix_statistics"])
+        self.assertIsInstance(progress["matrix"], dict)
+        self.assertIsInstance(progress["request_accounting"], dict)
+        self.assertIsInstance(progress["policy_identity"], dict)
+        self.assertTrue(progress["cleanup_ok"])
+        self.assertTrue(progress["mock_stopped"])
+        mocked["cleanup"].assert_called_once()
+        mocked["process"].terminate.assert_called_once_with()
+        mocked["process"].wait.assert_called_once_with(timeout=10)
+
+    def test_a1_t02_results_from_matrix_progress_exception_returns_nonzero(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with self.boundaries() as mocked:
+            with patch.object(
+                integration_mock, "results_from_matrix_progress",
+                side_effect=RuntimeError("results exploded"),
+            ), redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = integration_mock.main("messages", "baseline")
+        self.assertNotEqual(rc, 0)
+        failure = json.loads(stderr.getvalue())
+        self.assertIn("results exploded", failure["detail"])
+        progress = failure["progress"]
+        self.assertIn("RuntimeError: results exploded", progress["matrix_statistics_error"])
+        self.assertTrue(progress["cleanup_ok"])
+        self.assertTrue(progress["mock_stopped"])
+        mocked["cleanup"].assert_called_once()
+        mocked["process"].terminate.assert_called_once_with()
+
+    def test_a1_t03_invalid_matrix_statistics_objects_rejected(self):
+        for value in (None, "bad", [], {}, 0, {"policy": "baseline"}):
+            with self.subTest(value=value):
+                stderr = io.StringIO()
+                with self.boundaries() as mocked:
+                    with patch.object(
+                        integration_mock, "compute_matrix_statistics", return_value=value,
+                    ), redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                        rc = integration_mock.main("messages", "baseline")
+                self.assertNotEqual(rc, 0)
+                failure = json.loads(stderr.getvalue())
+                self.assertEqual(failure["status"], "failed")
+                self.assertIn("matrix statistics", failure["detail"].lower())
+                self.assertTrue(failure["progress"]["cleanup_ok"])
+                mocked["cleanup"].assert_called_once()
+
+    def test_a1_t04_wrong_policy_or_fixture_statistics_rejected(self):
+        original = integration_mock.compute_matrix_statistics
+
+        def mutate_and_return(mutator):
+            def wrapped(cases, policy, results_doc):
+                stats = copy.deepcopy(original(cases, policy, results_doc))
+                mutator(stats)
+                return stats
+            return wrapped
+
+        mutations = {
+            "wrong_policy": (lambda stats: stats.update(policy="lightweight-dev"), "policy mismatch"),
+            "wrong_fixture": (lambda stats: stats.update(fixture_digest="0" * 64), "fixture digest mismatch"),
+            "wrong_total": (lambda stats: stats.update(total=87), "total"),
+            "wrong_partition": (lambda stats: stats.update(passed=87, failed=1), "passed"),
+            "anomalies": (lambda stats: stats.update(anomalies=["invalid_result_status:x"]), "anomalies"),
+            "all_bucket_mismatch": (lambda stats: stats["all"].update(not_run=0), "all.not_run"),
+        }
+        for name, (mutator, pattern) in mutations.items():
+            with self.subTest(name=name):
+                stderr = io.StringIO()
+                with self.boundaries() as mocked:
+                    with patch.object(
+                        integration_mock, "compute_matrix_statistics",
+                        side_effect=mutate_and_return(mutator),
+                    ), redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                        rc = integration_mock.main("messages", "baseline")
+                self.assertNotEqual(rc, 0)
+                failure = json.loads(stderr.getvalue())
+                self.assertIn(pattern, failure["detail"])
+                self.assertTrue(failure["progress"]["cleanup_ok"])
+                mocked["cleanup"].assert_called_once()
+
+    def test_a1_t05_matrix_failure_preserved_when_statistics_also_fail(self):
+        cases = integration_mock.load_dev_cases()
+
+        def failing_matrix(_port, _mock_log, _policy, _profile, progress=None, ledger=None):
+            progress["matrix"] = integration_mock.new_matrix_state(cases)
+            progress["stage"] = "dev_matrix"
+            raise AssertionError("matrix business failure")
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with self.boundaries() as mocked:
+            mocked["dev_matrix"].side_effect = failing_matrix
+            with patch.object(
+                integration_mock, "compute_matrix_statistics",
+                side_effect=RuntimeError("statistics secondary failure"),
+            ), redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = integration_mock.main("messages", "baseline")
+        self.assertNotEqual(rc, 0)
+        failure = json.loads(stderr.getvalue())
+        self.assertEqual(failure["detail"], "matrix business failure")
+        progress = failure["progress"]
+        self.assertIn("RuntimeError: statistics secondary failure", progress["matrix_statistics_error"])
+        self.assertIn("matrix", progress)
+        self.assertIn("request_accounting", progress)
+        self.assertIn("policy_identity", progress)
+        self.assertTrue(progress["cleanup_ok"])
+        self.assertTrue(progress["mock_stopped"])
+        mocked["cleanup"].assert_called_once()
+        mocked["process"].terminate.assert_called_once_with()
+
+    def test_a1_t06_statistics_failure_still_cleans_up(self):
+        stderr = io.StringIO()
+        with self.boundaries() as mocked:
+            with patch.object(
+                integration_mock, "compute_matrix_statistics",
+                side_effect=RuntimeError("cleanup still required"),
+            ), redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                rc = integration_mock.main("messages", "baseline")
+        self.assertNotEqual(rc, 0)
+        failure = json.loads(stderr.getvalue())
+        progress = failure["progress"]
+        self.assertTrue(progress["cleanup_ok"])
+        self.assertTrue(progress["mock_stopped"])
+        self.assertIsInstance(progress["request_accounting"], dict)
+        self.assertIsInstance(progress["policy_identity"], dict)
+        mocked["cleanup"].assert_called_once()
+        mocked["process"].terminate.assert_called_once_with()
+        mocked["process"].wait.assert_called_once_with(timeout=10)
+
+    def test_a1_t07_candidate_success_path_unaffected(self):
+        cases = integration_mock.load_dev_cases()
+
+        def make_record(model):
+            return {
+                "path": "/step_plan/v1/messages",
+                "model": model,
+                "body": {"model": model},
+                "x_api_key_present": True,
+                "x_api_key_sha256": authorization_fingerprint("validation-only"),
+                "authorization_present": True,
+                "authorization_sha256": authorization_fingerprint("Bearer validation-only"),
+            }
+
+        base_models = ["mock-step-5", "mock-flash", "mock-flash", "mock-flash", "mock-step-5", "mock-step-5"]
+        matrix_models = []
+        for case in cases:
+            model = integration_mock.policy_expectation(case, "lightweight-dev")["logical_model"]
+            matrix_models.append(integration_mock.PROVIDER_MODELS[model])
+        candidate_records = [make_record(model) for model in base_models + matrix_models]
+        stdout = io.StringIO()
+        with self.boundaries() as mocked:
+            mocked["dev_matrix"].side_effect = self._complete_dev_matrix("lightweight-dev", cases)
+            with patch.object(integration_mock, "read_records", return_value=candidate_records):
+                with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+                    rc = integration_mock.main("messages", "lightweight-dev")
+        self.assertEqual(rc, 0)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["policy"], "lightweight-dev")
+        stats = report["matrix_statistics"]
+        self.assertEqual(stats["policy"], "lightweight-dev")
+        self.assertEqual(stats["all"]["actual_step5"], 63)
+        self.assertEqual(stats["all"]["actual_flash"], 37)
+        self.assertEqual(stats["must_step5"]["error_downgrade_count"], 0)
+        self.assertEqual(stats["held_out"]["actual_step5"], 2)
+        self.assertEqual(stats["held_out"]["actual_flash"], 6)
+        self.assertEqual(report["policy_identity"]["policy"], "lightweight-dev")
+        self.assertIsNotNone(report["policy_identity"]["overlay_sha256"])
+
+    def test_a1_t08_openai_and_non_matrix_paths_unaffected(self):
+        stdout = io.StringIO()
+        with self.boundaries("openai") as mocked, redirect_stdout(stdout):
+            rc = integration_mock.main("openai")
+        self.assertEqual(rc, 0)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["status"], "passed")
+        self.assertIsNone(report["matrix_statistics"])
+        self.assertIsNone(report["policy_identity"])
+        mocked["cleanup"].assert_called_once()
+
+    def test_failure_evidence_file_preserves_progress_and_cleanup(self):
+        process = Mock()
+        process.wait.return_value = 0
+        models = {"data": [{"id": model} for model in [
+            "step-router", "step-5-explicit", "step-3.7-flash-explicit",
+            "step-router-v2", "vllm-sr/auto", "stepthesis/step5", "stepthesis/step37-flash",
+        ]]}
+        initial_stats = {
+            "enforcement": "hard", "hard_limit": 106, "accepted_requests": 0, "rejected_requests": 0,
+        }
+        final_stats = {
+            "enforcement": "hard", "hard_limit": 106, "accepted_requests": 0, "rejected_requests": 0,
+        }
+
+        def fake_render(_template, target, _env, profile="openai", policy="baseline"):
+            return real_render_config(
+                _template, target, _env, profile=profile, policy=policy,
+            )
+
+        def fake_dev_matrix(_port, _mock_log, _policy, _profile, progress=None, ledger=None):
+            progress["stage"] = "dev_matrix"
+            progress["matrix"] = {
+                "expected_cases": 2,
+                "expected_case_ids": ["ok", "bad", "never"],
+                "completed": [{"case_id": "ok", "status": "PASS"}],
+                "completed_case_ids": ["ok"],
+                "failed": [{"case_id": "bad", "error": "routing mismatch"}],
+                "failed_case_ids": ["bad"],
+                "current": {"case_id": "bad", "error": "routing mismatch"},
+                "not_run": ["never"],
+            }
+            raise AssertionError("dev matrix failed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence_dir = Path(tmp) / "evidence"
+            with (
+                patch.object(integration_mock.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")),
+                patch.object(integration_mock.subprocess, "Popen", return_value=process),
+                patch.object(integration_mock, "free_port", side_effect=[18080, 18081]),
+                patch.object(integration_mock, "wait_http"),
+                patch.object(integration_mock, "urlopen", return_value=io.BytesIO(json.dumps(models).encode())),
+                patch.object(integration_mock, "fetch_mock_stats", side_effect=[initial_stats, final_stats]),
+                patch.object(integration_mock.router, "render_config", side_effect=fake_render),
+                patch.object(integration_mock.router, "validate_rendered_backends"),
+                patch.object(integration_mock.router, "start_router", return_value=0),
+                patch.object(integration_mock.router, "cleanup_owned_container", return_value=True) as cleanup,
+                patch.object(integration_mock, "run_messages_checks", return_value={"requests": 6}),
+                patch.object(integration_mock, "run_dev_matrix", side_effect=fake_dev_matrix),
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                result = integration_mock.main("messages", "baseline", evidence_dir)
+            self.assertEqual(result, 1)
+            self.assertIn("dev matrix failed", stderr.getvalue())
+            cleanup.assert_called_once()
+            failure_files = list(evidence_dir.glob("failure-messages-baseline-*.json"))
+            self.assertEqual(len(failure_files), 1)
+            failure = json.loads(failure_files[0].read_text(encoding="utf-8"))
+            self.assertEqual(failure["status"], "failed")
+            self.assertEqual(failure["detail"], "dev matrix failed")
+            progress = failure["progress"]
+            self.assertEqual(progress["profile"], "messages")
+            self.assertEqual(progress["policy"], "baseline")
+            self.assertEqual(progress["stage"], "dev_matrix")
+            self.assertEqual(progress["matrix"]["completed"], [{"case_id": "ok", "status": "PASS"}])
+            self.assertEqual(progress["matrix"]["failed_case_ids"], ["bad"])
+            self.assertEqual(progress["matrix"]["current"]["case_id"], "bad")
+            self.assertEqual(progress["matrix"]["not_run"], ["never"])
+            self.assertIsInstance(progress["request_accounting"], dict)
+            self.assertEqual(progress["request_accounting"]["stats_final"], final_stats)
+            self.assertIsInstance(progress["policy_identity"], dict)
+            self.assertEqual(progress["policy_identity"]["policy"], "baseline")
+            self.assertIsNone(progress["policy_identity"]["overlay_sha256"])
+            self.assertIn("matrix_statistics_error", progress)
+            self.assertTrue(progress["cleanup_ok"])
+            self.assertTrue(progress["mock_stopped"])
+            self.assertEqual(failure["evidence_file"], str(failure_files[0]))
+        process.terminate.assert_called_once_with()
 
 
 class MessagesRequestChecksTests(unittest.TestCase):
@@ -672,6 +1287,19 @@ class MessagesRequestChecksTests(unittest.TestCase):
         self.assertEqual([body["model"] for body in requests[:2]], ["step-5-explicit", "step-3.7-flash-explicit"])
         self.assertEqual(records[4]["session_affinity"], records[5]["session_affinity"])
 
+    def test_run_messages_checks_records_six_request_ledger(self):
+        with self.transport() as (_requests, _records):
+            ledger: list[dict] = []
+            result = integration_mock.run_messages_checks(1, Path("unused"), ledger=ledger)
+        self.assertEqual(result["requests"], 6)
+        self.assertEqual(len(ledger), 6)
+        self.assertTrue(all(entry["status"] == "PASS" for entry in ledger))
+        counts = Counter(entry["provider_model"] for entry in ledger)
+        self.assertEqual(counts, {"mock-step-5": 3, "mock-flash": 3})
+        self.assertEqual(Counter(entry["expected_provider_model"] for entry in ledger), counts)
+        self.assertEqual([entry["mock_requests_before"] for entry in ledger], [0, 1, 2, 3, 4, 5])
+        self.assertEqual([entry["mock_requests_after"] for entry in ledger], [1, 2, 3, 4, 5, 6])
+
     def test_explicit_alias_route_mismatch_is_rejected(self):
         with self.transport(wrong_alias=True), self.assertRaisesRegex(AssertionError, "unexpected route"):
             integration_mock.run_messages_checks(1, Path("unused"))
@@ -683,3 +1311,143 @@ class MessagesRequestChecksTests(unittest.TestCase):
     def test_tool_loop_session_affinity_mismatch_is_rejected(self):
         with self.transport(wrong_session=True), self.assertRaisesRegex(AssertionError, "session affinity"):
             integration_mock.run_messages_checks(1, Path("unused"))
+
+
+class OpenAIToolContractTests(unittest.TestCase):
+    READ_FILE_TOOL = {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    }
+
+    def upstream(self, tools: list | None = None) -> dict:
+        body: dict = {"model": "mock-step-5", "messages": [{"role": "user", "content": "hi"}]}
+        if tools is not None:
+            body["tools"] = tools
+        return body
+
+    def call(self, name: str = "read_file", arguments: object = '{"path":"mock/note.txt"}', call_id: str = "call_mock_1") -> dict:
+        return {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        }
+
+    def test_read_file_contract_accepts_declared_path(self):
+        integration_mock.assert_valid_tool_calls(
+            [self.call()], "test", self.upstream([self.READ_FILE_TOOL]),
+        )
+
+    def test_lookup_contract_accepts_existing_term_arguments(self):
+        integration_mock.assert_valid_tool_calls(
+            [self.call("lookup", '{"term":"mock"}')], "test", self.upstream(TOOLS),
+        )
+
+    def test_contract_rejects_undeclared_tool_name(self):
+        with self.assertRaisesRegex(AssertionError, "undeclared tool"):
+            integration_mock.assert_valid_tool_calls(
+                [self.call("other", '{"path":"mock/note.txt"}')], "test",
+                self.upstream([self.READ_FILE_TOOL]),
+            )
+
+    def test_contract_rejects_tool_calls_without_declared_tools(self):
+        with self.assertRaisesRegex(AssertionError, "without declared tools"):
+            integration_mock.assert_valid_tool_calls([self.call()], "test", self.upstream())
+
+    def test_contract_rejects_read_file_term_misuse_and_missing_path(self):
+        for arguments, pattern in (
+            ('{"term":"mock"}', "missing required field"),
+            ("{}", "missing required field"),
+        ):
+            with self.subTest(arguments=arguments):
+                with self.assertRaisesRegex(AssertionError, pattern):
+                    integration_mock.assert_valid_tool_calls(
+                        [self.call(arguments=arguments)], "test",
+                        self.upstream([self.READ_FILE_TOOL]),
+                    )
+
+    def test_contract_rejects_wrong_basic_types(self):
+        for value in (123, None, ["x"], {"x": 1}, True):
+            with self.subTest(value=value):
+                arguments = json.dumps({"path": value})
+                with self.assertRaisesRegex(AssertionError, "type mismatch"):
+                    integration_mock.assert_valid_tool_calls(
+                        [self.call(arguments=arguments)], "test",
+                        self.upstream([self.READ_FILE_TOOL]),
+                    )
+
+    def test_contract_rejects_valid_json_that_is_not_an_object(self):
+        for arguments in ("[]", '"text"', "1", "null", "true"):
+            with self.subTest(arguments=arguments):
+                with self.assertRaisesRegex(AssertionError, "JSON object"):
+                    integration_mock.assert_valid_tool_calls(
+                        [self.call(arguments=arguments)], "test",
+                        self.upstream([self.READ_FILE_TOOL]),
+                    )
+
+    def test_contract_rejects_extra_fields(self):
+        with self.assertRaisesRegex(AssertionError, "unexpected field"):
+            integration_mock.assert_valid_tool_calls(
+                [self.call(arguments='{"path":"mock/note.txt","extra":1}')], "test",
+                self.upstream([self.READ_FILE_TOOL]),
+            )
+
+    def test_openai_sse_read_file_arguments_assemble_to_valid_path(self):
+        chunks = build_mock_stream_chunks({
+            "model": "mock-flash",
+            "messages": [{"role": "user", "content": "Read README.md"}],
+            "tools": [self.READ_FILE_TOOL],
+            "stream_options": {"include_usage": True},
+        })
+        raw = "".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+        summary = integration_mock.summarize_response(raw, stream=True)
+        self.assertEqual(summary["finish_reason"], "tool_calls")
+        call = summary["message"]["tool_calls"][0]
+        self.assertEqual(call["function"]["name"], "read_file")
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"path": "mock/note.txt"})
+        integration_mock.assert_valid_tool_calls(
+            summary["message"]["tool_calls"], "sse",
+            {"model": "mock-flash", "messages": [], "tools": [self.READ_FILE_TOOL]},
+        )
+
+    def test_openai_json_read_file_arguments_are_valid(self):
+        response = build_mock_response({
+            "model": "mock-flash",
+            "messages": [{"role": "user", "content": "Read README.md"}],
+            "tools": [self.READ_FILE_TOOL],
+        })
+        call = response["choices"][0]["message"]["tool_calls"][0]
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"path": "mock/note.txt"})
+
+    def test_openai_tool_choice_none_and_tool_result_do_not_emit_tool_calls(self):
+        none_body = {
+            "model": "mock-step-5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [self.READ_FILE_TOOL],
+            "tool_choice": "none",
+        }
+        none_response = build_mock_response(none_body)
+        self.assertEqual(none_response["choices"][0]["finish_reason"], "stop")
+        self.assertNotIn("tool_calls", none_response["choices"][0]["message"])
+        history_body = {
+            "model": "mock-step-5",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": None, "tool_calls": [self.call()]},
+                {"role": "tool", "tool_call_id": "call_mock_1", "content": "result"},
+            ],
+            "tools": [self.READ_FILE_TOOL],
+        }
+        history_response = build_mock_response(history_body)
+        self.assertEqual(history_response["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(
+            history_response["choices"][0]["message"]["content"], "mock tool result received",
+        )
+        self.assertNotIn("tool_calls", history_response["choices"][0]["message"])
