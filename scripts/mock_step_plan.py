@@ -14,6 +14,15 @@ PUBLIC_MODELS = (
     "step-router", "step-5-explicit", "step-3.7-flash-explicit",
     "step-router-v2", "vllm-sr/auto", "stepthesis/step5", "stepthesis/step37-flash",
 )
+MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+MAX_REJECTED_BODY_BYTES = 4 * 1024 * 1024
+REJECTED_DRAIN_TIMEOUT = 1.0
+_LIMITER_INIT_LOCK = threading.Lock()
+MOCK_MESSAGES_TOOL_INPUTS = {
+    "read_file": {"path": "mock/note.txt"},
+    "lookup": {"term": "mock"},
+    "read": {"path": "note.txt"},
+}
 
 
 class RequestLimiter:
@@ -83,8 +92,13 @@ def _has_tool_result(body: dict[str, Any]) -> bool:
     )
 
 
+def _tool_choice_disabled(body: dict[str, Any]) -> bool:
+    choice = body.get("tool_choice")
+    return choice == "none" or (isinstance(choice, dict) and choice.get("type") == "none")
+
+
 def _wants_tool_call(body: dict[str, Any], *, messages_api: bool = False) -> bool:
-    if _has_tool_result(body) or not body.get("tools") or body.get("tool_choice") == "none":
+    if _has_tool_result(body) or not body.get("tools") or _tool_choice_disabled(body):
         return False
     if messages_api and _wants_read_tool_call(body):
         return True
@@ -103,7 +117,7 @@ def _wants_read_tool_call(body: dict[str, Any]) -> bool:
     return (
         not _has_tool_result(body)
         and bool(body.get("tools"))
-        and body.get("tool_choice") != "none"
+        and not _tool_choice_disabled(body)
         and any("[MOCK_READ_OK]" in _message_text(message) for message in _messages(body))
     )
 
@@ -117,6 +131,14 @@ def _tool_name(body: dict[str, Any]) -> str:
         if isinstance(function, dict) and function.get("name"):
             return str(function["name"])
     return "mock_tool"
+
+
+def _tool_call_input(name: str) -> dict[str, Any]:
+    return dict(MOCK_MESSAGES_TOOL_INPUTS.get(name, {}))
+
+
+def _tool_call_arguments(body: dict[str, Any]) -> str:
+    return json.dumps(_tool_call_input(_tool_name(body)), ensure_ascii=False, separators=(",", ":"))
 
 
 def _wants_stream_error(body: dict[str, Any]) -> bool:
@@ -150,7 +172,7 @@ def build_mock_response(body: dict[str, Any], response_model: str | None = None)
             "tool_calls": [{
                 "id": "call_mock_1",
                 "type": "function",
-                "function": {"name": _tool_name(body), "arguments": '{"term":"mock"}'},
+                "function": {"name": _tool_name(body), "arguments": _tool_call_arguments(body)},
             }],
         }
         finish_reason = "tool_calls"
@@ -194,7 +216,7 @@ def build_mock_stream_chunks(body: dict[str, Any], response_model: str | None = 
                 "index": 0,
                 "id": "call_mock_1",
                 "type": "function",
-                "function": {"name": _tool_name(body), "arguments": '{"term":"mock"}'},
+                "function": {"name": _tool_name(body), "arguments": _tool_call_arguments(body)},
             }]}, "finish_reason": None}]),
             chunk([{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]),
         ]
@@ -216,10 +238,11 @@ def build_mock_stream_chunks(body: dict[str, Any], response_model: str | None = 
 def build_messages_response(body: dict[str, Any], response_model: str | None = None) -> dict[str, Any]:
     if _wants_tool_call(body, messages_api=True):
         read_call = _wants_read_tool_call(body)
+        tool_name = "read" if read_call else _tool_name(body)
         content = [{
             "type": "tool_use", "id": "call_mock_1",
-            "name": "read" if read_call else _tool_name(body),
-            "input": {"path": "note.txt"} if read_call else {"term": "mock"},
+            "name": tool_name,
+            "input": _tool_call_input(tool_name),
         }]
         stop_reason = "tool_use"
     else:
@@ -267,12 +290,74 @@ def build_messages_stream_chunks(body: dict[str, Any], response_model: str | Non
 
 
 class MockStepPlanHandler(BaseHTTPRequestHandler):
+    timeout = 10
+
     def _request_limiter(self) -> RequestLimiter:
         limiter = getattr(self.server, "request_limiter", None)
         if limiter is None:
-            limiter = RequestLimiter(getattr(self.server, "max_requests", None))
-            self.server.request_limiter = limiter
+            with _LIMITER_INIT_LOCK:
+                limiter = getattr(self.server, "request_limiter", None)
+                if limiter is None:
+                    limiter = RequestLimiter(getattr(self.server, "max_requests", None))
+                    self.server.request_limiter = limiter
         return limiter
+
+    def _content_length(self) -> int | None:
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            return 0
+        try:
+            length = int(raw)
+        except (TypeError, ValueError):
+            return None
+        if length < 0:
+            return None
+        return length
+
+    def _drain_rejected_body(self) -> bool:
+        """Consume a bounded request body before closing a rejected connection.
+
+        Closing a socket with unread request bytes can reset the connection on
+        Windows, which aborts the client before it reads the 429 response.
+        """
+        length = self._content_length()
+        if length is None or length > MAX_REJECTED_BODY_BYTES:
+            self.close_connection = True
+            return False
+        if length == 0:
+            return True
+        try:
+            previous_timeout = self.connection.gettimeout()
+        except OSError:
+            previous_timeout = None
+        remaining = length
+        try:
+            self.connection.settimeout(REJECTED_DRAIN_TIMEOUT)
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    self.close_connection = True
+                    return False
+                remaining -= len(chunk)
+            return True
+        except (TimeoutError, OSError):
+            self.close_connection = True
+            return False
+        finally:
+            try:
+                self.connection.settimeout(previous_timeout)
+            except OSError:
+                pass
+
+    def _send_json_error(self, status: int, error_type: str, message: str, *, close: bool = False) -> None:
+        payload = json.dumps({"error": {"type": error_type, "message": message}}).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        if close:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(payload)
 
     def do_GET(self):
         if self.path == "/stats":
@@ -306,19 +391,29 @@ class MockStepPlanHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         if not self._request_limiter().try_accept():
-            payload = json.dumps({
-                "error": {"type": "rate_limit_error", "message": "mock POST request limit exceeded"},
-            }).encode()
-            self.send_response(429)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self._drain_rejected_body()
+            self._send_json_error(
+                429, "rate_limit_error", "mock POST request limit exceeded", close=True,
+            )
             return
-        length = int(self.headers.get("Content-Length", "0"))
+        length = self._content_length()
+        if length is None or length > MAX_REQUEST_BODY_BYTES:
+            self.close_connection = True
+            self._send_json_error(
+                400, "invalid_request_error", "invalid or oversized Content-Length", close=True,
+            )
+            return
         try:
-            body = json.loads(self.rfile.read(length))
-        except json.JSONDecodeError:
+            raw_body = self.rfile.read(length) if length else b""
+        except (TimeoutError, OSError):
+            self.close_connection = True
+            return
+        try:
+            body = json.loads(raw_body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self.send_error(400)
+            return
+        if not isinstance(body, dict):
             self.send_error(400)
             return
         simulate = getattr(self.server, "simulate_router_upstream", False)

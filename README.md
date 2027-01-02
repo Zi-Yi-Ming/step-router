@@ -166,6 +166,12 @@ python -m step_router router stop
 
 vLLM Semantic Router performs this selection online before forwarding the request. Complex rules outrank simple rules. These are explainable deterministic rules, not a trained semantic classifier.
 
+### Experimental candidate policy
+
+The production default remains the Baseline `native-routing` recipe. An experimental candidate overlay (`config/policies/lightweight-dev.yaml`) is available only for explicit evaluation through `render_config(..., policy="lightweight-dev")` and `scripts/integration_mock.py --policy lightweight-dev`; `sr`, `router start`, and `router validate` still use Baseline and the existing public model IDs and aliases are unchanged.
+
+In synthetic dev fixtures and official-image local Mock checks, the candidate uses keyword rules to route self-contained tasks such as drafting a commit message or listing inline defaults to Flash. Complex work, long context, conversation history, active tool loops and explicit file operations stay on Step 5. Explicit model aliases keep their requested model. In a small live Step Plan comparison (R4), the candidate reduced Step 5 requests and Step 5 token usage, but total CLI tokens increased and the four light tasks took 25.75% longer in aggregate. The run does not establish a consistent latency, cost, quota or quality benefit. See [native routing](docs/native-routing.md) for the rules, fixtures and limitations.
+
 ## Research & Evaluation
 The repository also includes offline cache experiments and synthetic semantic-routing evaluations. They are research tools, not production guarantees.
 
@@ -188,6 +194,7 @@ Both `openai` and `messages` profiles pass integration tests against the officia
 
 - Messages covers dynamic routing, both explicit aliases, JSON/SSE, tool-error history, session affinity, and authentication propagation.
 - OpenAI passes the existing 53 routing cases plus connectivity, tool-loop, and streaming regressions.
+- In R5.1, both profiles passed all 100 development cases (62 original, 26 from R1 and 12 from R5) with each policy (`baseline` and `lightweight-dev`). The local Mock accepted 106 POSTs and rejected 0 per Messages run. Each OpenAI run recorded 162 HTTP POSTs, matching the expected count. None of the four runs called Step Plan.
 - The A–G cache mock is a separate in-process check and does not traverse the Router or Mock HTTP server.
 
 Step Code launcher (`sr`) verification levels:
@@ -210,3 +217,4 @@ Not verified for this version: interactive TTY sessions, long-running stability,
 - Official Semantic Router v0.5.0 does not decode some Step Plan error envelopes and may surface upstream errors as a generic HTTP 400.
 - Real Step Plan validation used non-interactive `--print` and default reasoning effort. Fixed Flash/Step 5 and Auto → Step 5/Flash calls, a Flash read-tool follow-up, and partial Auto tool loops/cross-model continuity passed; interactive TTY sessions, long-running stability, broad complex engineering tasks, and arbitrary tool/cross-model histories remain separate validation targets.
 - No evidence yet of reduced cost, latency, or improved task success from routing.
+- The R5 candidate protection rules were verified offline and with the official Router image plus a local Mock; they were not rerun against real Step Plan.

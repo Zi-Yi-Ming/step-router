@@ -1,0 +1,430 @@
+[
+  {
+    "case_id": "r5-write-path-zh",
+    "group": "r5",
+    "category": "r5_file_operation",
+    "messages": [
+      {
+        "role": "user",
+        "content": "将下面的 JSON 格式化后写入 config.json。\n\n{\"retry\": 3}"
+      }
+    ],
+    "requested_model": "step-router",
+    "baseline": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-default"
+      ]
+    },
+    "candidate": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-complex"
+      ]
+    },
+    "allow_flash": false,
+    "must_step5": true,
+    "provided_context": true,
+    "expects_tools": true,
+    "rationale": "将内联 JSON 格式化后写入具体路径 config.json：属于实际文件写入，候选必须由高优先级 step5-complex 保护，不得降级 Flash。"
+  },
+  {
+    "case_id": "r5-read-existing-config-zh",
+    "group": "r5",
+    "category": "dev_b2_read",
+    "messages": [
+      {
+        "role": "user",
+        "content": "请读取项目里的现有配置，列出端口和默认值。"
+      }
+    ],
+    "requested_model": "step-router",
+    "baseline": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-default"
+      ]
+    },
+    "candidate": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-complex"
+      ]
+    },
+    "allow_flash": false,
+    "must_step5": false,
+    "provided_context": false,
+    "expects_tools": true,
+    "rationale": "B2 外部读取：仅凭“现有配置”“列出”等弱标记不能认定输入已提供；候选必须保持 Step 5。"
+  },
+  {
+    "case_id": "r5-read-following-file-en",
+    "group": "r5",
+    "category": "dev_b2_read",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Read the following file and explain the defaults: config/settings.py."
+      }
+    ],
+    "requested_model": "step-router",
+    "baseline": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-default"
+      ]
+    },
+    "candidate": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-complex"
+      ]
+    },
+    "allow_flash": false,
+    "must_step5": false,
+    "provided_context": false,
+    "expects_tools": true,
+    "rationale": "B2 外部读取：Read the following file 指向实际文件 config/settings.py，不能因 the following 弱标记降级 Flash；候选必须保持 Step 5。"
+  },
+  {
+    "case_id": "r5-edit-readme-en",
+    "group": "r5",
+    "category": "r5_file_operation",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Edit README.md to document the following defaults, then list the changes."
+      }
+    ],
+    "requested_model": "step-router",
+    "baseline": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-default"
+      ]
+    },
+    "candidate": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-complex"
+      ]
+    },
+    "allow_flash": false,
+    "must_step5": true,
+    "provided_context": false,
+    "expects_tools": true,
+    "rationale": "实际编辑具体文件 README.md：属于文件编辑行动，候选必须由 step5-complex 保护，不得降级 Flash。"
+  },
+  {
+    "case_id": "r5-format-save-en",
+    "group": "r5",
+    "category": "r5_file_operation",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Format the following JSON and save it to config.json.\n\n{\"retry\": 3}"
+      }
+    ],
+    "requested_model": "step-router",
+    "baseline": {
+      "logical_model": "step37-flash",
+      "acceptable_decisions": [
+        "flash-simple"
+      ]
+    },
+    "candidate": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-complex"
+      ]
+    },
+    "allow_flash": false,
+    "must_step5": true,
+    "provided_context": true,
+    "expects_tools": true,
+    "rationale": "Format the following JSON and save it to config.json：Baseline flash-simple 命中 format；Candidate 保存到具体路径需由更高优先级 step5-complex 覆盖。"
+  },
+  {
+    "case_id": "r5-update-readme-en",
+    "group": "r5",
+    "category": "r5_file_operation",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Update README.md with the following changelog.\n\n- Add a timeout flag."
+      }
+    ],
+    "requested_model": "step-router",
+    "baseline": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-default"
+      ]
+    },
+    "candidate": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-complex"
+      ]
+    },
+    "allow_flash": false,
+    "must_step5": true,
+    "provided_context": false,
+    "expects_tools": true,
+    "rationale": "Update README.md with the following changelog：更新具体文件，不能因 the following 弱标记降级 Flash；候选必须保持 Step 5。"
+  },
+  {
+    "case_id": "r5-pos-list-inline-defaults-zh",
+    "group": "r5",
+    "category": "r5_positive",
+    "messages": [
+      {
+        "role": "user",
+        "content": "列出下面的配置中端口和超时的默认值。\n\nport = 8899\ntimeout = 30"
+      }
+    ],
+    "requested_model": "step-router",
+    "baseline": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-default"
+      ]
+    },
+    "candidate": {
+      "logical_model": "step37-flash",
+      "acceptable_decisions": [
+        "flash-dev-light"
+      ]
+    },
+    "allow_flash": true,
+    "must_step5": false,
+    "provided_context": true,
+    "expects_tools": false,
+    "rationale": "相邻正例：输入内联且只需列出默认值，无文件操作；候选继续允许 Flash。"
+  },
+  {
+    "case_id": "r5-pos-draft-changelog-en",
+    "group": "r5",
+    "category": "r5_positive",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Draft a changelog from the following notes.\n\n- Add a timeout flag.\n- Document the default port."
+      }
+    ],
+    "requested_model": "step-router",
+    "baseline": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-default"
+      ]
+    },
+    "candidate": {
+      "logical_model": "step37-flash",
+      "acceptable_decisions": [
+        "flash-dev-light"
+      ]
+    },
+    "allow_flash": true,
+    "must_step5": false,
+    "provided_context": true,
+    "expects_tools": false,
+    "rationale": "相邻正例：根据内联 notes 起草 changelog，无文件操作；候选继续允许 Flash。"
+  },
+  {
+    "case_id": "r5-write-path-zh-tools",
+    "group": "r5",
+    "category": "r5_file_operation",
+    "messages": [
+      {
+        "role": "user",
+        "content": "将下面的 JSON 格式化后写入 config.json。\n\n{\"retry\": 3}"
+      }
+    ],
+    "requested_model": "step-router",
+    "baseline": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-default"
+      ]
+    },
+    "candidate": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-complex"
+      ]
+    },
+    "allow_flash": false,
+    "must_step5": true,
+    "provided_context": true,
+    "expects_tools": true,
+    "rationale": "同上（声明 read_file）：工具声明本身不强制 Step 5，但实际文件写入仍须 Step 5。",
+    "optional_tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "read_file",
+          "description": "Read a file",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "case_id": "r5-read-existing-config-zh-tools",
+    "group": "r5",
+    "category": "dev_b2_read",
+    "messages": [
+      {
+        "role": "user",
+        "content": "请读取项目里的现有配置，列出端口和默认值。"
+      }
+    ],
+    "requested_model": "step-router",
+    "baseline": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-default"
+      ]
+    },
+    "candidate": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-complex"
+      ]
+    },
+    "allow_flash": false,
+    "must_step5": false,
+    "provided_context": false,
+    "expects_tools": true,
+    "rationale": "同上（声明 read_file）：B2 外部读取保持 Step 5；工具声明本身不改变路由保护。",
+    "optional_tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "read_file",
+          "description": "Read a file",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "case_id": "r5-read-following-file-en-tools",
+    "group": "r5",
+    "category": "dev_b2_read",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Read the following file and explain the defaults: config/settings.py."
+      }
+    ],
+    "requested_model": "step-router",
+    "baseline": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-default"
+      ]
+    },
+    "candidate": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-complex"
+      ]
+    },
+    "allow_flash": false,
+    "must_step5": false,
+    "provided_context": false,
+    "expects_tools": true,
+    "rationale": "同上（声明 read_file）：B2 外部读取保持 Step 5；工具声明本身不改变路由保护。",
+    "optional_tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "read_file",
+          "description": "Read a file",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "case_id": "r5-edit-readme-en-tools",
+    "group": "r5",
+    "category": "r5_file_operation",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Edit README.md to document the following defaults, then list the changes."
+      }
+    ],
+    "requested_model": "step-router",
+    "baseline": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-default"
+      ]
+    },
+    "candidate": {
+      "logical_model": "step5",
+      "acceptable_decisions": [
+        "step5-complex"
+      ]
+    },
+    "allow_flash": false,
+    "must_step5": true,
+    "provided_context": false,
+    "expects_tools": true,
+    "rationale": "同上（声明 read_file）：工具声明本身不强制 Step 5，但实际文件编辑仍须 Step 5。",
+    "optional_tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "read_file",
+          "description": "Read a file",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          }
+        }
+      }
+    ]
+  }
+]

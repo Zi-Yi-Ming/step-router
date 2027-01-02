@@ -38,6 +38,8 @@ PROFILES = {
         "auth_extra": 'header: x-api-key\n            prefix: ""',
     },
 }
+POLICIES = ("baseline", "lightweight-dev")
+POLICY_DIR = ROOT / "config" / "policies"
 VALIDATION_DOCKER_ENV = (
     "STEP_PLAN_BASE_URL",
     "STEP5_MODEL_ID",
@@ -99,15 +101,161 @@ def resolve_profile(profile: str) -> dict:
         raise ValueError(f"unknown router profile {profile!r}; choose openai or messages") from exc
 
 
+def resolve_policy(policy: str) -> Path | None:
+    if policy not in POLICIES:
+        raise ValueError(f"unknown routing policy {policy!r}; choose " + " or ".join(POLICIES))
+    if policy == "baseline":
+        return None
+    return POLICY_DIR / f"{policy}.yaml"
+
+
+def _policy_keyword_names(recipe: dict) -> list[str]:
+    signals = recipe.get("signals") or {}
+    keywords = signals.get("keywords") or []
+    return [rule.get("name") for rule in keywords if isinstance(rule, dict)]
+
+
+def _validate_policy_conditions(recipe: dict, decision: dict) -> None:
+    signals = recipe.get("signals") or {}
+    declared = {
+        "keyword": set(_policy_keyword_names(recipe)),
+        "context": {rule.get("name") for rule in signals.get("context") or [] if isinstance(rule, dict)},
+        "conversation": {rule.get("name") for rule in signals.get("conversation") or [] if isinstance(rule, dict)},
+    }
+
+    def walk(node: object) -> None:
+        if not isinstance(node, dict):
+            raise ValueError("policy decision rules must be mappings")
+        if "type" in node:
+            signal_type = node.get("type")
+            if signal_type not in declared:
+                raise ValueError(f"policy decision references unsupported signal type {signal_type!r}")
+            if node.get("name") not in declared[signal_type]:
+                raise ValueError(
+                    f"policy decision {decision.get('name')!r} references undeclared "
+                    f"{signal_type} signal {node.get('name')!r}"
+                )
+            return
+        for condition in node.get("conditions") or []:
+            walk(condition)
+
+    walk(decision.get("rules"))
+
+
+def _apply_policy(text: str, policy: str) -> str:
+    overlay_path = resolve_policy(policy)
+    if overlay_path is None:
+        return text
+    if not overlay_path.is_file():
+        raise ValueError(f"routing policy overlay is missing: {overlay_path.name}")
+    overlay = _load_router_config(overlay_path.read_text(encoding="utf-8"))
+    if overlay.get("name") != policy:
+        raise ValueError("routing policy overlay name does not match the requested policy")
+    config = _load_router_config(text)
+    recipes = config.get("recipes")
+    if not isinstance(recipes, list):
+        raise ValueError("router config recipes must be a list")
+    recipe_name = overlay.get("recipe")
+    recipe = next(
+        (item for item in recipes if isinstance(item, dict) and item.get("name") == recipe_name),
+        None,
+    )
+    if recipe is None:
+        raise ValueError(f"routing policy recipe {recipe_name!r} was not found")
+    signals = recipe.setdefault("signals", {})
+    if not isinstance(signals, dict):
+        raise ValueError("routing policy recipe signals must be a mapping")
+    keywords = signals.setdefault("keywords", [])
+    if not isinstance(keywords, list) or any(not isinstance(rule, dict) for rule in keywords):
+        raise ValueError("routing policy recipe keywords must be a list of mappings")
+    by_name = {rule.get("name"): rule for rule in keywords}
+
+    extensions = overlay.get("extend_keyword_signals") or {}
+    if not isinstance(extensions, dict):
+        raise ValueError("extend_keyword_signals must be a mapping")
+    for signal_name, extra_keywords in extensions.items():
+        rule = by_name.get(signal_name)
+        if rule is None:
+            raise ValueError(f"cannot extend unknown keyword signal {signal_name!r}")
+        if not isinstance(extra_keywords, list) or any(
+            not isinstance(keyword, str) or not keyword.strip() for keyword in extra_keywords
+        ):
+            raise ValueError(f"keyword extensions for {signal_name!r} must be non-empty strings")
+        existing = list(rule.get("keywords") or [])
+        for keyword in extra_keywords:
+            if keyword not in existing:
+                existing.append(keyword)
+        rule["keywords"] = existing
+
+    added_signals = overlay.get("add_keyword_signals") or []
+    if not isinstance(added_signals, list):
+        raise ValueError("add_keyword_signals must be a list")
+    for rule in added_signals:
+        if not isinstance(rule, dict):
+            raise ValueError("added keyword signals must be mappings")
+        name = rule.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("added keyword signal requires a name")
+        if name in by_name:
+            raise ValueError(f"keyword signal {name!r} already exists in the recipe")
+        if rule.get("operator") not in {"OR", "AND", "NOR"}:
+            raise ValueError(f"keyword signal {name!r} has an unsupported operator")
+        words = rule.get("keywords")
+        if not isinstance(words, list) or not words or any(
+            not isinstance(keyword, str) or not keyword.strip() for keyword in words
+        ):
+            raise ValueError(f"keyword signal {name!r} requires a non-empty keyword list")
+        keywords.append(rule)
+        by_name[name] = rule
+
+    decisions = recipe.setdefault("decisions", [])
+    if not isinstance(decisions, list) or any(not isinstance(item, dict) for item in decisions):
+        raise ValueError("routing policy recipe decisions must be a list of mappings")
+    decision_names = {item.get("name") for item in decisions}
+    priorities = {item.get("priority") for item in decisions}
+    added_decisions = overlay.get("add_decisions") or []
+    if not isinstance(added_decisions, list):
+        raise ValueError("add_decisions must be a list")
+    for decision in added_decisions:
+        if not isinstance(decision, dict):
+            raise ValueError("added policy decisions must be mappings")
+        name = decision.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("added policy decision requires a name")
+        if name in decision_names:
+            raise ValueError(f"decision {name!r} already exists in the recipe")
+        priority = decision.get("priority")
+        if not isinstance(priority, int) or isinstance(priority, bool):
+            raise ValueError(f"decision {name!r} requires an integer priority")
+        if priority in priorities:
+            raise ValueError(f"decision {name!r} reuses existing priority {priority}")
+        _validate_policy_conditions(recipe, decision)
+        decisions.append(decision)
+        decision_names.add(name)
+        priorities.add(priority)
+
+    return yaml_dump(config)
+
+
+def yaml_dump(config: dict) -> str:
+    import yaml
+
+    return yaml.safe_dump(
+        config, sort_keys=False, allow_unicode=True, default_flow_style=False, width=4096,
+    )
+
+
 def render_config(
     template_path: Path,
     output_path: Path,
     env: Mapping[str, str],
     profile: str = "openai",
     *,
+    policy: str = "baseline",
     allow_local_mock_without_key: bool = False,
 ) -> Path:
     selected = resolve_profile(profile)
+    resolve_policy(policy)
     base_url = step_plan_base_url(env, allow_local_mock_without_key=allow_local_mock_without_key)
     protocol = env.get("STEP_PLAN_PROTOCOL", urlsplit(base_url).scheme).strip() or urlsplit(base_url).scheme
     if protocol != urlsplit(base_url).scheme:
@@ -128,6 +276,7 @@ def render_config(
     unresolved = [name for name in PLACEHOLDERS if name in text]
     if unresolved:
         raise ValueError("unresolved template placeholders: " + ", ".join(unresolved))
+    text = _apply_policy(text, policy)
     if "STEP_PLAN_API_KEY" not in text:
         raise ValueError("template must keep the STEP_PLAN_API_KEY environment reference")
     _validate_model_identities(text)
@@ -397,8 +546,11 @@ def start_router(
     host_port: int = 8899,
     labels: Mapping[str, str] | None = None,
     profile: str = "openai",
+    policy: str = "baseline",
+    pull: str | None = None,
 ) -> int:
     resolve_profile(profile)
+    resolve_policy(policy)
     api_key = resolve_api_key(env)
     if not api_key:
         print("STEP_PLAN_API_KEY is missing; run scripts/init_credentials.ps1 or set it in .env", file=sys.stderr)
@@ -422,11 +574,12 @@ def start_router(
         return error.returncode
     config_dir = config_dir or ROOT / "config"
     config_path = render_config(
-        template_path or ROOT / "config" / "router.yaml", config_dir / "router.runtime.yaml", env, profile=profile,
+        template_path or ROOT / "config" / "router.yaml", config_dir / "router.runtime.yaml", env,
+        profile=profile, policy=policy,
     )
     try:
         result = _run_docker(
-            build_docker_command(config_path, container_name, host_port=host_port, labels=labels),
+            build_docker_command(config_path, container_name, host_port=host_port, labels=labels, pull=pull),
             env={"STEP_PLAN_API_KEY": api_key},
         )
     except _DockerError as exc:
